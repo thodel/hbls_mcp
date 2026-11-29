@@ -47,3 +47,12 @@ print, gold and OCR draw the end of "STEINMAUR (HERREN VON)" differently.
 Known limits: the abbreviation pages are set in three columns and the OCR cuts them in two (CER 30 % on
 I 11); the gold counts as members everyone printed in small capitals, including parents named in passing,
 and takes bracketed years "(1421-1462)" as life dates where the print does not say otherwise.
+
+Full run (29.11.2026, 5,777 pages, 14 left truncated after the retries and cut with what they hold): the
+sigla read from the abbreviation lists include BERN, ZÜRICH, URI, ZUG and the other cantons (there they
+stand for the state archives) and AU; on the stoplist they had removed the canton articles. A siglum that
+opens a bold paragraph with text in the body now stays a headword (`abbrev.py`). Running heads the OCR set
+in bold at the top of a column ("**SCHWYZ**" above the continued text) and the front matter before
+printed page 1 (contributors listed by canton) no longer open articles (`segment.py`). The gold figures are
+unchanged (headword F1 0.98); one real article is lost to the running-head rule, CHATEAU D'ŒX (II 566),
+whose bracket the OCR dropped.

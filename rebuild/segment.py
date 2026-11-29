@@ -35,6 +35,8 @@ _PARTICLE = r"(?:von|vom|der|de|des|di|du|la|le|zur|zum|VON|VOM|DER|DE|DES|DI|DU
 _SUFFIX = re.compile(rf"^\s*,\s*((?:{_PARTICLE}|[A-ZÄÖÜÆŒ][A-ZÄÖÜÆŒ\-]+)(?:\s+(?:{_PARTICLE}|[A-ZÄÖÜÆŒ][A-ZÄÖÜÆŒ\-]+))*)(?=[\s.,;(]|$)")
 _HEADER = re.compile(r"^\[HEADER\]\s*(.*)$")
 _COL = re.compile(r"^\[COL \d\]\s*$")
+# a bold line with nothing after it and no full stop: a running head ("**SCHWYZ**"), not "**KLOSTER.**"
+_BARE_BOLD = re.compile(r"^\*\*[^*]{1,60}[^.*]\*\*$")
 _RUNNING = re.compile(r"^[A-ZÄÖÜÆŒ0-9][A-ZÄÖÜÆŒ0-9 ,.'’()\-]{1,60}$")  # a stray running head line
 
 
@@ -62,7 +64,7 @@ def is_headword(h: str) -> bool:
 
 def page_lines(text: str) -> tuple[int | None, list[tuple[int, str]]]:
     """Printed page number and the paragraph lines of one page as (column, line)."""
-    printed, col, out, first_in_col = None, 1, [], True
+    printed, col, out, first_in_col = None, 1, [], 0   # first_in_col: running-head lines seen; 2 = body
     for ln in text.splitlines():
         ln = ln.strip()
         if not ln:
@@ -73,14 +75,19 @@ def page_lines(text: str) -> tuple[int | None, list[tuple[int, str]]]:
             continue
         if _COL.match(ln):
             col = int(ln[5])
-            first_in_col = True
+            first_in_col = 0
             continue
-        if first_in_col and _RUNNING.match(ln) and not ln.startswith("**") and len(ln.split()) <= 4:
-            n = printed_number(ln)
-            printed = printed if printed is not None else n
-            first_in_col = False
+        # a running head the OCR left at the top of a column: "KLARER", "WESEN)", or set bold with nothing
+        # after it ("**SCHWYZ**" above the continued text of the canton article); at most two such lines
+        bare_bold = _BARE_BOLD.match(ln)
+        if first_in_col < 2 and (bare_bold or (_RUNNING.match(ln) and not ln.startswith("**"))) \
+                and len(ln.split()) <= 4:
+            if not bare_bold:
+                n = printed_number(ln)
+                printed = printed if printed is not None else n
+            first_in_col += 1
             continue
-        first_in_col = False
+        first_in_col = 2
         out.append((col, ln))
     return printed, out
 
@@ -136,9 +143,24 @@ def lis_flags(keys: list[str]) -> set[int]:
     return set(range(n)) - keep
 
 
+def body_start(rows: list[tuple[int, str]]) -> int | None:
+    """The PDF page of printed page 1: the page before the first one numbered 2 that the next pages
+    continue (3, or 4 after a plate). Title, contents, contributors and abbreviations come before it;
+    their lines ("**ZÜRICH:** Dr. phil. Edwin HAUSER, Adjunkt …") are no articles. None if the run
+    does not hold the opening pages (a pilot, a single page)."""
+    printed = {p: page_lines(t or "")[0] for p, t in rows}
+    for p in sorted(printed):
+        if printed[p] == 2 and (printed.get(p + 1) == 3 or printed.get(p + 2) == 4):
+            return p - 1
+    return None
+
+
 def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict]:
-    rows = con.execute("SELECT page, text FROM pages WHERE volume=? AND mode=? AND status='ok' ORDER BY page",
+    rows = con.execute("SELECT page, text FROM pages WHERE volume=? AND mode=? AND status!='pending' ORDER BY page",
                        (volume, mode)).fetchall()
+    start = body_start(rows)
+    if start is not None:
+        rows = [r for r in rows if r[0] >= start]
     arts: list[dict] = []
     cur: dict | None = None
     last_printed, last_pdf = None, None

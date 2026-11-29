@@ -146,3 +146,44 @@ def test_gold_files_are_complete():
         assert g["cer_region"] in ("c1a", "c1b", "c2a", "c2b")
         for a in g["articles"]:
             assert a["type"] in ("fam", "bio", "geo", "tem", "verweis"), (f.name, a["headword"])
+
+
+def test_a_bold_running_head_does_not_open_an_article(monkeypatch):
+    monkeypatch.setattr(segment, "STOPLIST", {"SKL"})   # not the stoplist of whatever build lies on this machine
+    # HBLS VI p. 330: the canton article SCHWYZ runs on; the OCR set the running heads in bold
+    text = ("[HEADER] 320 SCHWYZ\n[COL 1]\n**SCHWYZ** (s. *GLS*). Einer der drei Urkantone, Ulrich Kätzli,\n"
+            "[COL 2]\nWESEN)\n**SCHWYZ**\nwar alt Landammann.\n**SCHWYZER.** Familie.")
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE pages (volume INTEGER, page INTEGER, mode TEXT, status TEXT, text TEXT)")
+    con.execute("INSERT INTO pages VALUES (6, 330, 'columns', 'ok', ?)", (text,))
+    arts = segment.segment_volume(con, 6, "columns")
+    assert [a["headword"] for a in arts] == ["SCHWYZ", "SCHWYZER"]
+    assert "Kätzli, war alt Landammann." in arts[0]["text"]
+
+
+def test_a_siglum_that_opens_an_article_stays_a_headword():
+    from rebuild import abbrev
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE pages (volume INTEGER, page INTEGER, mode TEXT, status TEXT, text TEXT)")
+    con.execute("INSERT INTO pages VALUES (1, 11, 'columns', 'ok', ?)",
+                ("BIBLIOGRAPHISCHE ABKÜRZUNGEN\nSKL = Schweizerisches Künstler-Lexikon.\n"
+                 "ZUG = Staatsarchiv Zug.\nURI = Staatsarchiv Uri.",))
+    con.execute("INSERT INTO pages VALUES (7, 775, 'columns', 'ok', ?)",
+                ("**ZUG** (franz. Zoug. S. *GLS*). Stadt und Kanton seit 1352.\n**SKL**\n",))
+    found = abbrev.sigla(con)
+    assert {"SKL", "ZUG", "URI"} <= found
+    assert found & abbrev.body_headwords(con) == {"ZUG"}   # a bare bold SKL is no article
+
+
+def test_front_matter_is_skipped_and_a_bold_title_with_a_stop_is_kept(monkeypatch):
+    monkeypatch.setattr(segment, "STOPLIST", {"SKL"})
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE pages (volume INTEGER, page INTEGER, mode TEXT, status TEXT, text TEXT)")
+    pages = {8: "[COL 1]\n**ZÜRICH:** Dr. phil. Edwin HAUSER, Adjunkt des Staatsarchivs. [E. H.]",
+             12: "[HEADER] A\n[COL 1]\n**A.** Münzzeichen.",
+             13: "[HEADER] 2 AARAU\n[COL 1]\n**AARAU.** Stadt.",
+             14: "[HEADER] 3 AARBERG\n[COL 1]\n**KLOSTER.**\nI. Kte. Bern."}
+    for p, t in pages.items():
+        con.execute("INSERT INTO pages VALUES (1, ?, 'columns', 'ok', ?)", (p, t))
+    arts = segment.segment_volume(con, 1, "columns")
+    assert [a["headword"] for a in arts] == ["A", "AARAU", "KLOSTER"]   # no ZÜRICH from the contributors
