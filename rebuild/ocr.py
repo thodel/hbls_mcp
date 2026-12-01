@@ -231,7 +231,7 @@ def run(con, items, mode, workers, retry=False, max_attempts=3):
     if not API_KEY:
         sys.exit("GPUSTACK_API_KEY not set")
     register(con, items, mode)
-    states = ("error", "truncated", "empty") if retry else ("pending",)
+    states = ("error", "truncated", "empty", "suspect") if retry else ("pending",)  # suspect: rebuild/check.py
     keys = set(items)
     todo = [(v, p, a) for v, p, a in con.execute(
         f"SELECT volume, page, attempts FROM pages WHERE mode=? AND attempts < ? "

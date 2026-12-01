@@ -20,6 +20,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+from .check import invented, layers
 from .evaluate import key
 
 HERE = Path(__file__).parent
@@ -156,20 +157,26 @@ def body_start(rows: list[tuple[int, str]]) -> int | None:
 
 
 def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict]:
-    rows = con.execute("SELECT page, text FROM pages WHERE volume=? AND mode=? AND status!='pending' ORDER BY page",
-                       (volume, mode)).fetchall()
-    start = body_start(rows)
+    rows = con.execute("SELECT page, text, status FROM pages WHERE volume=? AND mode=? AND status!='pending' "
+                       "ORDER BY page", (volume, mode)).fetchall()
+    start = body_start([(p, t) for p, t, _ in rows])
     if start is not None:
         rows = [r for r in rows if r[0] >= start]
+    layer = layers(con, volume)   # the text layer, to drop columns the OCR invented (rebuild/check.py)
     arts: list[dict] = []
     cur: dict | None = None
     last_printed, last_pdf = None, None
     prev_pdf = None
-    for pdf_page, text in rows:
+    for pdf_page, text, status in rows:
         if prev_pdf is not None and pdf_page != prev_pdf + 1:
             cur = None  # a gap (pilot, missing page): the text at the top belongs to an article we do not have
         prev_pdf = pdf_page
         printed, lines = page_lines(text or "")
+        if printed == 500 and "KISTENPASS" in (text or "")[:200] and (volume, pdf_page) != (4, 510):
+            printed = None      # the running head of the prompt example, copied
+        if pdf_page in layer:   # a plate, map or family tree interrupts no article; what the OCR wrote there is dropped
+            drop = invented(text, layer[pdf_page])
+            lines = [(c, ln) for c, ln in lines if c not in drop]
         if printed is None and last_printed is not None and last_pdf is not None:
             printed = last_printed + (pdf_page - last_pdf)  # plates have no number; text pages count on
         if printed is not None:

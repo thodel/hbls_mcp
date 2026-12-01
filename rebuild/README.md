@@ -9,6 +9,7 @@ members (2,623 of 4,330). This folder rebuilds it from the page images.
 |---|---|---|
 | 0 | `gold/`, `evaluate.py` | 30 pages transcribed from the images; CER, headword F1, member F1 |
 | 1 | `ocr.py` | page OCR, qwen3.8-27b on GPUStack, each column at 300 dpi, markup for headwords and members |
+| 1b | `check.py` | OCR against the PDF text layer: invented columns dropped, suspect pages read again |
 | 2 | `segment.py`, `abbrev.py`, `stoplist.txt` | cut into articles over columns and pages; sigla never open an article |
 | 3 | `members.py`, `structure.py` | members by rule; branches, members, offices, kinship by qwen (JSON schema), checked by rules |
 | 4–5 | `build.py` | the database: server schema plus stable ids, branches, offices, data version |
@@ -56,3 +57,12 @@ in bold at the top of a column ("**SCHWYZ**" above the continued text) and the f
 printed page 1 (contributors listed by canton) no longer open articles (`segment.py`). The gold figures are
 unchanged (headword F1 0.98); one real article is lost to the running-head rule, CHATEAU D'ŒX (II 566),
 whose bracket the OCR dropped.
+
+Invented text (found 01.12.2026, `check.py`): on plates, maps, family trees and blank pages qwen wrote text
+that is not printed — mostly the example of its own prompt ("[HEADER] 500 KISTENPASS", "**KISTLER.**
+Familien der Kte. Bern und Schwyz.", eleven false KISTLER articles across the volumes) or plausible articles
+("AARBURG, Stadt im Kanton Luzern, an der Reuss"). The gold pages are all text pages and could not show
+it. Each OCR column is now compared with the text layer of its page by shared 6-letter sequences: read
+columns share 0.9 and more, invented ones 0.0–0.05, maps and captions 0.08–0.5. Columns below 0.5 are
+dropped (176 of about 11,000; 21,935 → 21,667 articles); 53 pages whose length disagrees with the text
+layer are read once more. Gold figures unchanged.

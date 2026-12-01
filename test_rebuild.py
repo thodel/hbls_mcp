@@ -187,3 +187,37 @@ def test_front_matter_is_skipped_and_a_bold_title_with_a_stop_is_kept(monkeypatc
         con.execute("INSERT INTO pages VALUES (1, ?, 'columns', 'ok', ?)", (p, t))
     arts = segment.segment_volume(con, 1, "columns")
     assert [a["headword"] for a in arts] == ["A", "AARAU", "KLOSTER"]   # no ZÜRICH from the contributors
+
+
+def test_check_finds_invented_columns_and_suspect_pages():
+    from rebuild import check
+    real = "**KITT.** Altes Geschlecht der Stadt Zürich, Seiler, Bürger 1535, Pfarrer in Seebach. " * 30
+    layer = check.norm(real.replace("Geschlecht", "Ge schlecht"))      # the text layer splits words
+    invent = "**AARBURG,** Stadt im Kanton Luzern, an der Reuss, 430 m ü. M., mit einer Burg der Grafen."
+    page = "[COL 1]\n" + real + "\n[COL 2]\n" + invent
+    assert check.invented(page, layer) == {2}
+    assert check.invented("[COL 1]\n" + invent, "") == {1}                # a plate: no text layer at all
+    assert check.judge(4, 300, "[COL 1]\n" + real, layer)[0] is None
+    assert check.judge(1, 86, "[COL 1]\n" + real[:600], layer)[0] == "suspect"     # most of the page missing
+    kist = "[HEADER] 500 KISTENPASS\n[COL 1]\n**KISTLER.** Familien der Kte. Bern und Schwyz. " + real
+    assert "prompt example or refusal in the text" in check.judge(1, 292, kist, layer)[1]
+    assert check.judge(4, 510, kist, layer)[0] is None
+
+
+def test_the_cutter_drops_invented_columns_and_runs_on(monkeypatch):
+    from rebuild import check
+    monkeypatch.setattr(segment, "STOPLIST", {"SKL"})
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE pages (volume INTEGER, page INTEGER, mode TEXT, status TEXT, text TEXT)")
+    con.execute("CREATE TABLE layer (volume INTEGER, page INTEGER, text TEXT)")
+    a = "**AARBERG.** Stadt im Kt. Bern, Sitz der Grafen von"
+    b = "Aarberg und Neuenburg."
+    pages = {40: ("[COL 1]\n" + a, a),
+             41: ("[HEADER] 500 KISTENPASS\n[COL 1]\n**KISTLER.** Familien der Kte. Bern und Schwyz.", ""),
+             42: ("[COL 1]\n" + b + "\n[COL 2]\n**AARBURG,** Stadt im Kanton Luzern, an der Reuss, 430 m.", b)}
+    for p, (t, lay) in pages.items():
+        con.execute("INSERT INTO pages VALUES (1, ?, 'columns', 'ok', ?)", (p, t))
+        con.execute("INSERT INTO layer VALUES (1, ?, ?)", (p, check.norm(lay)))
+    arts = segment.segment_volume(con, 1, "columns")
+    assert [x["headword"] for x in arts] == ["AARBERG"]            # no KISTLER from the plate, no AARBURG
+    assert arts[0]["text"].endswith("Sitz der Grafen von Aarberg und Neuenburg.")   # runs on across the plate
