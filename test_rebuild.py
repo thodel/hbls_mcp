@@ -221,3 +221,57 @@ def test_the_cutter_drops_invented_columns_and_runs_on(monkeypatch):
     arts = segment.segment_volume(con, 1, "columns")
     assert [x["headword"] for x in arts] == ["AARBERG"]            # no KISTLER from the plate, no AARBURG
     assert arts[0]["text"].endswith("Sitz der Grafen von Aarberg und Neuenburg.")   # runs on across the plate
+
+
+def test_namesakes_on_one_page_keep_their_own_members(tmp_path, monkeypatch):
+    sdb = tmp_path / "structure.db"
+    monkeypatch.setattr(build_mod, "struct_connect", lambda: structure.connect(sdb))
+    mk = lambda t: {"volume": 1, "pdf_page": 95, "printed_page": 80, "column": 1, "headword": "ABT", "type": "fam",  # noqa: E731
+                    "text": t, "flags": [], "target": None}
+    one, two = mk("**ABT.** Familie der Stadt Bern."), mk("**ABT.** Familie der Stadt Zürich.")
+    assert structure.article_id(one) == structure.article_id(two)
+    con = structure.connect(sdb)
+    for a, name in ((one, "Anna"), (two, "Zeno")):
+        res = {"branches": [], "members": [{"nr": None, "given": name, "birth": None, "death": None, "branch": None,
+                                            "offices": [], "kin": [], "anchor": ""}]}
+        con.execute("INSERT INTO structure VALUES (?,?,?,?,?,?,?,?)",
+                    (f"{structure.article_id(a)}@{structure.text_hash(a)}", structure.text_hash(a), "x", "ok",
+                     json.dumps(res), None, 1, ""))
+    con.commit()
+    out = tmp_path / "o.db"
+    build_mod.build([one, two], out, "t", None)
+    rows = sqlite3.connect(out).execute("SELECT a.stable_id, m.given FROM articles a JOIN members m ON m.article_id=a.id "
+                                        "ORDER BY a.id").fetchall()
+    assert rows == [("hbls-1-95-ABT", "Anna"), ("hbls-1-95-ABT-2", "Zeno")]
+
+
+def test_a_canton_is_no_family():
+    a = {"type": "geo", "headword": "LUZERN", "text": "**LUZERN** (Stadt und Kanton. S. *GLS*). — 1. PETER, 1400-1450, "
+         "Schultheiss. — 2. HANS, Schultheiss."}
+    assert not structure.is_family(a)
+    assert structure.is_family(dict(a, text=a["text"].replace("S. *GLS*", "Familie")))
+
+
+def test_an_answer_cut_off_is_asked_again_in_halves(monkeypatch):
+    def ask(client, prompt, attempt):
+        text = prompt.split("Text:\n")[1]
+        if len(text) > 2000:
+            raise ValueError("finish_reason length")
+        return {"branches": [], "members": [{"nr": None, "given": w} for w in text.split() if w.startswith("N")]}
+    monkeypatch.setattr(structure, "ask", ask)
+    text = " — ".join(f"N{i} Schultheiss und Landvogt zu Trachselwald" for i in range(120))
+    res = structure.structure_article(None, {"headword": "REDING", "text": text})
+    assert [m["given"] for m in res["members"]] == [f"N{i}" for i in range(120)]   # none lost, none twice
+
+
+def test_loops_remarks_and_back_matter_open_no_articles(monkeypatch):
+    monkeypatch.setattr(segment, "STOPLIST", set())
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE pages (volume INTEGER, page INTEGER, mode TEXT, status TEXT, text TEXT)")
+    con.execute("INSERT INTO pages VALUES (7, 825, 'columns', 'ok', ?)",
+                ("[COL 1]\n**ZYRO.** Familie der Stadt Thun.\n" + "**ZYRO.** (Fortsetzung.)\n" * 50
+                 + "**ZZ.** Schluss. Aus.\n" * 9,))
+    con.execute("INSERT INTO pages VALUES (7, 826, 'columns', 'ok', '[COL 1]\nSCHLUSSWORT der Redaktion')")
+    arts = segment.segment_volume(con, 7, "columns")
+    assert [a["headword"] for a in arts] == ["ZYRO", "ZZ"]
+    assert arts[0]["text"] == "**ZYRO.** Familie der Stadt Thun." and "SCHLUSSWORT" not in arts[1]["text"]

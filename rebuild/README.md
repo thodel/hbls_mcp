@@ -60,9 +60,28 @@ whose bracket the OCR dropped.
 
 Invented text (found 01.12.2026, `check.py`): on plates, maps, family trees and blank pages qwen wrote text
 that is not printed — mostly the example of its own prompt ("[HEADER] 500 KISTENPASS", "**KISTLER.**
-Familien der Kte. Bern und Schwyz.", eleven false KISTLER articles across the volumes) or plausible articles
+Familien der Kte. Bern und Schwyz.", a false bold KISTLER on 17 pages) or plausible articles
 ("AARBURG, Stadt im Kanton Luzern, an der Reuss"). The gold pages are all text pages and could not show
 it. Each OCR column is now compared with the text layer of its page by shared 6-letter sequences: read
 columns share 0.9 and more, invented ones 0.0–0.05, maps and captions 0.08–0.5. Columns below 0.5 are
-dropped (176 of about 11,000; 21,935 → 21,667 articles); 53 pages whose length disagrees with the text
+dropped (176 of about 11,000); 53 pages whose length disagrees with the text
 layer are read once more. Gold figures unchanged.
+
+First staging build (02.12.2026) and what checking it showed, all invisible on the gold pages:
+- 628 article ids are shared by namesakes on one page (ABT, ABT). The qwen results were stored by id, so
+  228 articles carried a namesake's members. They are now stored and looked up by the hash of the text.
+- Places and cantons (LUZERN, SOLOTHURN, WALLIS) became families because their lists of mayors look like
+  members. An article that cites the *GLS* in its first 200 characters is a place and has no members.
+- The second reading of II 450 looped ("**BUNDESSTAAT.** (Fortsetzung.)", 253 articles); repeated lines
+  and such remarks open no article. The closing words of VII and VIII and the register of VIII are cut.
+- Articles whose answer did not fit (REDING, STEIGER, SCHMID) are asked again in halves.
+
+| staging, 30 gold pages | 02.12. 03:00 | after the corrections |
+|---|---|---|
+| Headword F1 | 0.98 | 0.98 |
+| Member P / R / F1 | 0.92 / 0.93 / 0.93 | **0.96 / 0.93 / 0.95** |
+| Both life years right | 96 % | 96 % |
+
+Still weak: the type of an article (bio, geo, tem, fam) is right for about four in five gold articles; a
+canton article that the cutter splits (LUZERN IV 759) is still a "family"; seven pages lack text and are
+read once more as whole pages (I 86, I 222, III 29, VI 497, VI 689, VII 176, VII 424).

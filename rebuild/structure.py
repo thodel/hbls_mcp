@@ -105,8 +105,19 @@ def article_id(a: dict) -> str:
     return f"hbls-{a['volume']}-{a['pdf_page']}-{key(a['headword']).upper()}"
 
 
+def text_hash(a: dict) -> str:
+    """What a result belongs to. Not the article id: 628 ids are shared by namesakes on one page (ABT, ABT)."""
+    return hashlib.sha1(a["text"].encode()).hexdigest()[:16]
+
+
+def is_place(a: dict) -> bool:
+    """A place, river, canton: it cites the Geographisches Lexikon at once ("LUZERN (Stadt und Kanton. S. *GLS*)").
+    The mayors and abbots it lists are not members of a family LUZERN."""
+    return bool(re.search(r"\bGLS\b", a["text"][:200]))
+
+
 def is_family(a: dict) -> bool:
-    if a.get("type") == "verweis":
+    if a.get("type") == "verweis" or is_place(a):
         return False
     # one member is enough: many families have a single one ("KLÄY … — ALFRED, * 1853"), most of VIII
     return a.get("type") == "fam" or len(find_members(a["text"], a["headword"])) >= 1
@@ -145,15 +156,26 @@ def ask(client: httpx.Client, prompt: str, attempt: int) -> dict:
 def structure_article(client: httpx.Client, a: dict, attempt: int = 0) -> dict:
     parts = pieces(a)
     branches, members = [], []
-    for i, part in enumerate(parts):
+    i = 0
+    while i < len(parts):
+        part = parts[i]
         what = "the text" if len(parts) == 1 else f"part {i + 1} of {len(parts)}"
         context = f"Family: {a['headword']}.\n"
-        if i and branches:
+        if branches:
             context += "Branches so far: " + "; ".join(f"{b['label']}. {b['name']}" for b in branches) + "\n"
-        if i and members:
+        if members:
             last = members[-1]
             context += f"Last member of the previous part: nr {last.get('nr')}, {last.get('given')}.\n"
-        res = ask(client, PROMPT.format(what=what, context=context, text=part), attempt)
+        try:
+            res = ask(client, PROMPT.format(what=what, context=context, text=part), attempt)
+        except ValueError as e:   # answer cut off at max_tokens: the same text in two halves
+            if "length" not in str(e) or len(part) < 1500:
+                raise
+            mid = part.rfind(" — ", len(part) // 4, len(part) * 3 // 4)
+            mid = mid if mid > 0 else part.rfind(" ", 0, len(part) // 2)
+            parts[i:i + 1] = [part[:mid], part[mid:]]
+            continue
+        i += 1
         seen = {b["label"] for b in branches}
         branches += [b for b in res.get("branches", []) if b["label"] not in seen]
         members += res.get("members", [])
@@ -208,9 +230,10 @@ def run(articles: list[dict], workers: int, limit: int | None = None, retry: boo
     for a in articles:
         if not is_family(a):
             continue
-        aid, h = article_id(a), hashlib.sha1(a["text"].encode()).hexdigest()[:16]
-        row = con.execute("SELECT hash, prompt, status FROM structure WHERE aid=?", (aid,)).fetchone()
-        if row and row[0] == h and row[1] == PROMPT_VERSION and (row[2] == "ok" or not retry):
+        h = text_hash(a)
+        aid = f"{article_id(a)}@{h}"
+        states = {s for s, in con.execute("SELECT status FROM structure WHERE hash=? AND prompt=?", (h, PROMPT_VERSION))}
+        if "ok" in states or (states and not retry) or any(h == x[2] for x in todo):
             continue
         todo.append((a, aid, h))
     todo = todo[:limit] if limit else todo

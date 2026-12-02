@@ -7,7 +7,8 @@
 #   2. stoplist from the abbreviation pages, cutting into articles (rebuild.abbrev, rebuild.segment)
 #   3. qwen structure of the family articles (rebuild.structure)
 #   4. hbls.staging.db (rebuild.build) and the gold-standard figures (rebuild.evaluate)
-# Embeddings and the switch of the live database are NOT done here.
+#   5. embeddings of the staging database (embed_db.py)
+# The switch of the live database is NOT done here. To rebuild: remove staging.built and staging.embedded.
 #   crontab: 0 23 * * * /bin/bash $HOME/hbls_build/code/rebuild/night_run.sh
 set -uo pipefail
 B=$HOME/hbls_build
@@ -39,6 +40,13 @@ if [ "$h" -ge 7 ] && [ "$h" -lt 23 ] && [ -z "${HBLS_NIGHT_FORCE:-}" ]; then
   echo "$(date -Is) daytime: GPUStack qwen only 23-07, not starting"; exit 0
 fi
 echo "=== $(date -Is) night run, $(left) s left"
+embed() {  # resumable; the marker keeps a later night from rebuilding the database under its embeddings
+  (cd "$B/code" && timeout -k 30 "$(left)" /home/tobias/mcp/venv/bin/python embed_db.py --db "$B/hbls.staging.db" --quiet) \
+    && touch "$B/staging.embedded"
+  echo "$(date -Is) embeddings: $([ -f "$B/staging.embedded" ] && echo complete || echo 'not finished, next night')"
+}
+if [ -f "$B/staging.embedded" ]; then echo "staging complete, nothing to do: remove the cron entry"; exit 0; fi
+if [ -f "$B/staging.built" ]; then embed; exit 0; fi
 if [ "$(pending registered)" -lt 5777 ] || [ "$(pending ocr)" -gt 0 ]; then
   timeout -k 30 "$(left)" $PY -m rebuild.ocr run --all --mode columns --workers "$WORKERS"
   $PY -m rebuild.check        # plates, and pages to read once more (CPU only)
@@ -47,19 +55,22 @@ if [ "$(pending registered)" -lt 5777 ] || [ "$(pending ocr)" -gt 0 ]; then
   $PY -m rebuild.ocr status
   if [ "$(pending ocr)" -gt 0 ]; then echo "$(date -Is) OCR not finished, next night"; exit 0; fi
 fi
+if [ -s "$B/reread_page.txt" ]; then   # pages whose reading by columns lost text (rebuild.check)
+  timeout -k 30 "$(left)" $PY -m rebuild.ocr run --list "$B/reread_page.txt" --mode page --workers "$WORKERS"
+fi
 if [ ! -s "$B/articles.jsonl" ] || [ "$B/pages.db" -nt "$B/articles.jsonl" ]; then
   $PY -m rebuild.abbrev
   $PY -m rebuild.segment --out "$B/articles.jsonl.tmp" && mv "$B/articles.jsonl.tmp" "$B/articles.jsonl"
 fi
 [ "$(left)" -gt 600 ] || exit 0
-timeout -k 30 "$(left)" $PY -m rebuild.structure --articles "$B/articles.jsonl" --workers "$WORKERS"
+timeout -k 30 "$(left)" $PY -m rebuild.structure --articles "$B/articles.jsonl" --workers "$WORKERS" --retry
 todo=$($PY - <<'PY'
 import json, os, sqlite3
-from rebuild.structure import article_id, is_family
+from rebuild.structure import is_family, text_hash
 done = {r[0] for r in sqlite3.connect(os.path.expanduser("~/hbls_build/structure.db")).execute(
-    "SELECT aid FROM structure WHERE status='ok'")}
+    "SELECT hash FROM structure WHERE status='ok'")}
 print(sum(1 for ln in open(os.path.expanduser("~/hbls_build/articles.jsonl"))
-          if is_family(a := json.loads(ln)) and article_id(a) not in done))
+          if is_family(a := json.loads(ln)) and text_hash(a) not in done))
 PY
 )
 echo "$(date -Is) family articles left: $todo"
@@ -71,3 +82,7 @@ if [ ! -s "$B/hbls.staging.db" ] || [ "$B/structure.db" -nt "$B/hbls.staging.db"
   $PY -m rebuild.evaluate --system db --db "$B/hbls.staging.db" --json "$B/eval_staging.json"
   echo "$(date -Is) STAGING BUILT $V"
 fi
+[ -s "$B/hbls.staging.db" ] && touch "$B/staging.built"
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+systemctl --user try-restart mcp-hbls-staging.service   # it still holds the file the build replaced
+embed

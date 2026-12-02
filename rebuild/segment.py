@@ -20,7 +20,7 @@ import re
 import sqlite3
 from pathlib import Path
 
-from .check import invented, layers
+from .check import READ, coverage, invented, layers
 from .evaluate import key
 
 HERE = Path(__file__).parent
@@ -144,6 +144,12 @@ def lis_flags(keys: list[str]) -> set[int]:
     return set(range(n)) - keep
 
 
+# the last page of articles where back matter follows: VII closing word, VIII closing word and systematic register
+BODY_END = {7: 825, 8: 215}
+_CONTINUED = re.compile(r"^\s*\(Fortsetzung\.?\)\s*$")
+_VOLUME_END = re.compile(r"^(?:ENDE DES\s+)?[A-ZÄÖÜ]{0,8}TEN BANDES\.$")
+
+
 def body_start(rows: list[tuple[int, str]]) -> int | None:
     """The PDF page of printed page 1: the page before the first one numbered 2 that the next pages
     continue (3, or 4 after a plate). Title, contents, contributors and abbreviations come before it;
@@ -162,6 +168,9 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
     start = body_start([(p, t) for p, t, _ in rows])
     if start is not None:
         rows = [r for r in rows if r[0] >= start]
+    if BODY_END.get(volume):
+        rows = [r for r in rows if r[0] <= BODY_END[volume]]
+    whole = dict(con.execute("SELECT page, text FROM pages WHERE volume=? AND mode='page' AND status='ok'", (volume,)))
     layer = layers(con, volume)   # the text layer, to drop columns the OCR invented (rebuild/check.py)
     arts: list[dict] = []
     cur: dict | None = None
@@ -171,7 +180,12 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
         if prev_pdf is not None and pdf_page != prev_pdf + 1:
             cur = None  # a gap (pilot, missing page): the text at the top belongs to an article we do not have
         prev_pdf = pdf_page
+        lay = layer.get(pdf_page, "")
+        if mode == "columns" and pdf_page in whole and lay and coverage(text, lay) < READ \
+                and coverage(whole[pdf_page], lay) > coverage(text, lay):
+            text = whole[pdf_page]   # the reading by columns lost text, the one of the whole page did not
         printed, lines = page_lines(text or "")
+        lines = [x for i, x in enumerate(lines) if i == 0 or x != lines[i - 1]]   # a loop of one line
         if printed == 500 and "KISTENPASS" in (text or "")[:200] and (volume, pdf_page) != (4, 510):
             printed = None      # the running head of the prompt example, copied
         if pdf_page in layer:   # a plate, map or family tree interrupts no article; what the OCR wrote there is dropped
@@ -183,6 +197,8 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
             last_printed, last_pdf = printed, pdf_page
         for i, (col, ln) in enumerate(lines):
             m = _HEAD.match(ln)
+            if _VOLUME_END.match(ln) or (m and _CONTINUED.match(m.group(2))):
+                continue   # "DRITTEN BANDES."; "**BUNDESSTAAT.** (Fortsetzung.)" is a model's remark
             if m and is_headword(m.group(1)):
                 hw = clean_headword(m.group(1))
                 sm = _SUFFIX.match(m.group(2)) if "," not in hw else None

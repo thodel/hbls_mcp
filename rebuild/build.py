@@ -34,7 +34,8 @@ from pathlib import Path
 
 from .evaluate import key
 from .members import find_members, proper
-from .structure import ROOT, article_id, check, connect as struct_connect, is_family, nr_value
+from .check import layers, without_invented
+from .structure import ROOT, article_id, check, connect as struct_connect, is_family, is_place, nr_value, text_hash
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import db as server_db  # noqa: E402  the schema contract of the server
@@ -104,8 +105,8 @@ def build(articles: list[dict], out: Path, version: str, pages_db: Path | None):
         if stmt.strip():
             con.execute(stmt)
     scon = struct_connect()
-    structured = {aid: json.loads(r) for aid, r in scon.execute(
-        "SELECT aid, result FROM structure WHERE status='ok'")}
+    structured = {h: json.loads(r) for h, r in scon.execute(
+        "SELECT hash, result FROM structure WHERE status='ok'")}
     seen_ids: dict[str, int] = {}
     n_mem = {"llm": 0, "rule": 0, "bio": 0}
     n_review = 0
@@ -115,7 +116,7 @@ def build(articles: list[dict], out: Path, version: str, pages_db: Path | None):
         sid = base if seen_ids[base] == 1 else f"{base}-{seen_ids[base]}"
         text = plain(a["text"])
         typ = a["type"]
-        res = structured.get(base) if seen_ids[base] == 1 else None
+        res = None if is_place(a) else structured.get(text_hash(a))   # by text, never by headword and page
         if res and res["members"] and typ not in ("verweis",):
             typ = "fam"
         cat = "tem" if typ == "verweis" else typ
@@ -189,10 +190,12 @@ def build(articles: list[dict], out: Path, version: str, pages_db: Path | None):
             n_mem[m["source"]] += 1
     if pages_db and pages_db.exists():
         pcon = sqlite3.connect(f"file:{pages_db}?mode=ro", uri=True)
+        lay = {v: layers(pcon, v) for v in range(1, 9)}
         printed = {(a["volume"], a["pdf_page"]): a.get("printed_page") for a in articles}
         con.executemany("INSERT INTO page_texts VALUES (?,?,?,?)",
-                        [(v, p, printed.get((v, p)), t) for v, p, t in pcon.execute(
-                            "SELECT volume, page, text FROM pages WHERE mode='columns' AND status='ok'")])
+                        [(v, p, printed.get((v, p)), without_invented(t, lay[v][p]) if p in lay[v] else t)
+                         for v, p, t in pcon.execute("SELECT volume, page, text FROM pages WHERE mode='columns' "
+                                                     "AND status IN ('ok', 'suspect', 'truncated')")])
     con.execute("INSERT INTO fts_articles(rowid, headword, article_text) "
                 "SELECT id, headword, COALESCE(article_text,'') FROM articles")
     counts = {"articles": len(articles), "members": n_mem, "articles_with_review": n_review}

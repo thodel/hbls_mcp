@@ -30,6 +30,7 @@ import sqlite3
 SHARED = 0.5        # share of a column's 6-letter sequences found in the page's text layer
 MIN_GRAMS = 20      # a column this short (a line or two) is judged only on a page without text layer
 NO_TEXT = 300       # text-layer letters below which a page holds no text
+READ = 0.6          # share of the text layer the OCR must hold, or the page is read again as a whole
 LOW, HIGH = 0.75, 1.3
 FRONT = 20          # front matter (abbreviations in three columns) is not judged
 # the prompt's own example, copied where the image gave the model nothing to read
@@ -65,6 +66,25 @@ def invented(text: str, layer: str) -> set[int]:
         if len(g & lg) / len(g) < SHARED:
             out.add(i + 1)
     return out
+
+
+def without_invented(text: str, layer: str) -> str:
+    """The page text with the invented columns left out (their [COL n] line stays)."""
+    drop, out, col = invented(text, layer), [], 0
+    for ln in (text or "").splitlines():
+        m = re.match(r"^\[COL (\d)\]\s*$", ln)
+        if m:
+            col = int(m.group(1))
+        elif col in drop:
+            continue
+        out.append(ln)
+    return "\n".join(out)
+
+
+def coverage(text: str, layer: str) -> float:
+    """The share of the page's text layer that the OCR has: how much of the page was read."""
+    lg = grams(layer)
+    return len(lg & grams(norm(" ".join(columns(text))))) / len(lg) if lg else 1.0
 
 
 def fill_layer(con: sqlite3.Connection) -> None:
@@ -131,6 +151,11 @@ def main():
     if a.dry_run:
         con.rollback()
     con.commit()
+    lost = [(v, p) for v, p, _, _, text, layer in rows
+            if p > FRONT and len(layer) >= 1500 and coverage(text, layer) < READ]
+    if not a.dry_run:   # read as whole pages by the night run; the cutter takes the fuller reading
+        (DB_PATH.parent / "reread_page.txt").write_text("".join(f"{v} {p}\n" for v, p in lost))
+    print(len(lost), "pages with text missing, to read as whole pages:", lost)
     print(f"{n['invented']} invented columns (dropped by the cutter), {n['suspect']} pages to read again, "
           f"{n['kept']} suspect pages kept as read")
 
