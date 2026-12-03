@@ -101,10 +101,11 @@ def fill_layer(con: sqlite3.Connection) -> None:
     con.commit()
 
 
-def layers(con: sqlite3.Connection, volume: int) -> dict[int, str]:
+def layers(con: sqlite3.Connection, volume: int, page: int | None = None) -> dict[int, str]:
     """{pdf_page: normalised text layer}; empty when no check has run (tests, pilot)."""
     try:
-        return dict(con.execute("SELECT page, text FROM layer WHERE volume=?", (volume,)).fetchall())
+        return dict(con.execute("SELECT page, text FROM layer WHERE volume=? AND page=COALESCE(?, page)",
+                                (volume, page)).fetchall())
     except sqlite3.OperationalError:
         return {}
 
@@ -126,13 +127,36 @@ def judge(volume: int, page: int, text: str, layer: str) -> tuple[str | None, li
     return ("suspect" if why else None), why
 
 
+def recut(con: sqlite3.Connection, dry_run: bool) -> list[tuple[int, int]]:
+    """Pages the first run cut through their words (gutter from the ink): back to 'pending'."""
+    from .ocr import doc, gutter, ink_gutter, words_cut
+    out = []
+    for v, p, text, layer in con.execute("SELECT p.volume, p.page, p.text, l.text FROM pages p JOIN layer l "
+                                         "USING (volume, page) WHERE p.mode='columns' AND p.page>?", (FRONT,)).fetchall():
+        if len(layer) < 1500 or coverage(text, layer) >= 0.95:
+            continue
+        pg = doc(v)[p - 1]
+        words = [w for w in pg.get_text("words") if w[1] > pg.rect.height * 0.07 and w[2] - w[0] < pg.rect.width * 0.3]
+        old, new = ink_gutter(pg), gutter(pg)
+        if abs(old - new) > 8 and words_cut(words, old) > words_cut(words, new) + 5:
+            out.append((v, p))
+            if not dry_run:
+                con.execute("UPDATE pages SET status='pending', attempts=0 WHERE volume=? AND page=? AND mode='columns'", (v, p))
+    con.commit()
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--recut", action="store_true", help="once: queue the pages cut at the wrong gutter")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     from .ocr import DB_PATH, connect
     con = connect(DB_PATH)
     fill_layer(con)
+    if a.recut:
+        pages = recut(con, a.dry_run)
+        return print(len(pages), "pages to read again with the right column cut")
     con.execute("UPDATE pages SET status='ok' WHERE status='plate'")   # left by the first version
     rows = con.execute("SELECT p.volume, p.page, p.status, p.attempts, p.text, l.text FROM pages p "
                        "JOIN layer l USING (volume, page) WHERE p.mode='columns' AND p.status != 'pending'").fetchall()

@@ -275,3 +275,43 @@ def test_loops_remarks_and_back_matter_open_no_articles(monkeypatch):
     arts = segment.segment_volume(con, 7, "columns")
     assert [a["headword"] for a in arts] == ["ZYRO", "ZZ"]
     assert arts[0]["text"] == "**ZYRO.** Familie der Stadt Thun." and "SCHLUSSWORT" not in arts[1]["text"]
+
+
+def test_the_column_cut_follows_the_words():
+    ocr = pytest.importorskip("rebuild.ocr")
+    words = [(x, y, x + 35, y + 8) for y in range(60, 600, 10) for x in (40, 85, 130, 175, 260, 305, 350, 395)]
+    g = ocr.word_gutter(words, 480)
+    assert 210 <= g <= 260 and ocr.words_cut(words, g) == 0
+    assert ocr.words_cut(words, 190) > 50                  # where the ink cut it
+    assert ocr.word_gutter(words[:20], 480) is None         # a plate: no text layer to go by
+
+
+def test_a_worse_reading_never_replaces_a_better_one():
+    ocr = pytest.importorskip("rebuild.ocr")
+    from rebuild import check
+    con = sqlite3.connect(":memory:")
+    con.executescript(ocr.SCHEMA)
+    con.execute("CREATE TABLE layer (volume INTEGER, page INTEGER, text TEXT)")
+    good = "Furrer Jonas von Winterthur, Ochsenbein Ulrich von Nidau, Druey Daniel Henri von Faoug."
+    con.execute("INSERT INTO layer VALUES (2, 450, ?)", (check.norm(good),))
+    con.execute("INSERT INTO pages(volume, page, mode, status, text) VALUES (2, 450, 'columns', 'pending', ?)", (good,))
+    res = lambda t: {"status": "ok", "text": t, "finish": "stop", "seconds": 1, "pt": 1, "ct": 1}  # noqa: E731
+    ocr.save(con, 2, 450, "columns", res("**BUNDESSTAAT.** (Fortsetzung.)"))
+    assert con.execute("SELECT text, status, attempts FROM pages").fetchone() == (good, "ok", 1)
+    ocr.save(con, 2, 450, "columns", res(good + " Munzinger."))
+    assert con.execute("SELECT text FROM pages").fetchone()[0].endswith("Munzinger.")
+
+
+def test_an_article_after_a_signature_on_the_same_line_is_cut():
+    ln = "p. 41. [Fr. GISLER.] **SEEGRÆBEN** (Kt. Zürich). Polit. Gem. [X.] **nicht** fett."
+    assert segment.split_openings(ln) == ["p. 41. [Fr. GISLER.]", "**SEEGRÆBEN** (Kt. Zürich). Polit. Gem. [X.] **nicht** fett."]
+
+
+def test_member_ids_are_unique_when_branches_number_anew(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_mod, "struct_connect", lambda: structure.connect(tmp_path / "s.db"))
+    a = {"volume": 4, "pdf_page": 68, "printed_page": 58, "column": 1, "headword": "HALLER", "type": "fam", "flags": [],
+         "target": None, "text": "**HALLER.** Familien.\nA. Kanton Aargau. — 1. ULRICH, Kastlan. — 2. HANS, Vogt.\n"
+                                 "B. Kanton Bern. — 1. JOHANNES, 1487-1531, Reformator."}
+    build_mod.build([a], tmp_path / "o.db", "t", None)
+    ids = [r[0] for r in sqlite3.connect(tmp_path / "o.db").execute("SELECT stable_id FROM members ORDER BY id")]
+    assert ids == ["hbls-4-68-HALLER#1", "hbls-4-68-HALLER#2", "hbls-4-68-HALLER#1~2"]

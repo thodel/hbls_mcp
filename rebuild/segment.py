@@ -150,6 +150,19 @@ _CONTINUED = re.compile(r"^\s*\(Fortsetzung\.?\)\s*$")
 _VOLUME_END = re.compile(r"^(?:ENDE DES\s+)?[A-ZÄÖÜ]{0,8}TEN BANDES\.$")
 
 
+# "[Fr. GISLER.] **SEEGRÆBEN** (Kt. Zürich": an article whose line break the OCR lost, after the signature of the one before
+_OPENING = re.compile(r"(?<=\])[ \t]+(?=\*\*([^*]{2,60})\*\*[ \t]*(?:\S))")
+
+
+def split_openings(ln: str) -> list[str]:
+    out, start = [], 0
+    for m in _OPENING.finditer(ln):
+        if is_headword(m.group(1)):
+            out.append(ln[start:m.start()])
+            start = m.end()
+    return out + [ln[start:]]
+
+
 def body_start(rows: list[tuple[int, str]]) -> int | None:
     """The PDF page of printed page 1: the page before the first one numbered 2 that the next pages
     continue (3, or 4 after a plate). Title, contents, contributors and abbreviations come before it;
@@ -186,6 +199,7 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
             text = whole[pdf_page]   # the reading by columns lost text, the one of the whole page did not
         printed, lines = page_lines(text or "")
         lines = [x for i, x in enumerate(lines) if i == 0 or x != lines[i - 1]]   # a loop of one line
+        lines = [(c, part) for c, ln in lines for part in split_openings(ln)]
         if printed == 500 and "KISTENPASS" in (text or "")[:200] and (volume, pdf_page) != (4, 510):
             printed = None      # the running head of the prompt example, copied
         if pdf_page in layer:   # a plate, map or family tree interrupts no article; what the OCR wrote there is dropped

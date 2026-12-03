@@ -113,8 +113,36 @@ def page_count(volume: int) -> int:
     return doc(volume).page_count
 
 
+def word_gutter(words: list[tuple], width: float) -> float | None:
+    """x of the gap between the columns from the word boxes (x0, y0, x1, y1, …) of the text layer: the middle
+    of the widest strip near the centre that cuts no words. None where the layer holds too few words."""
+    words = [w for w in words if w[2] - w[0] < width * 0.3]
+    if len(words) < 150:
+        return None
+    xs = [width * (0.35 + 0.30 * i / 150) for i in range(151)]
+    cut = [words_cut(words, x) for x in xs]
+    low, best, run = min(cut) + 1, [], []
+    for x, c in zip(xs, cut):
+        run = run + [x] if c <= low else []
+        if len(run) > len(best):
+            best = run
+    return (best[0] + best[-1]) / 2
+
+
+def words_cut(words: list[tuple], x: float) -> int:
+    return sum(1 for w in words if w[0] < x - 3 and w[2] > x + 3)
+
+
 def gutter(page: pymupdf.Page) -> float:
-    """x of the gap between the two columns: the emptiest vertical strip of the middle third.
+    """x of the gap between the two columns: from the text layer, else from the ink."""
+    h = page.rect.height
+    g = word_gutter([w for w in page.get_text("words") if w[1] > h * 0.07], page.rect.width)
+    return g if g is not None else ink_gutter(page)
+
+
+def ink_gutter(page: pymupdf.Page) -> float:
+    """The emptiest vertical strip of the middle third. On 243 text pages (a picture, a table, a short column)
+    that was not the gutter and the cut went through the words; only used where the text layer is empty.
 
     The scans are not centred (the binding side shifts with recto/verso), so the middle of
     the page is not the gutter. Measured on a 50 dpi grey rendering of the page body."""
@@ -206,8 +234,22 @@ def ocr_page(client: httpx.Client, volume: int, page: int, mode: str, attempt: i
             "seconds": round(time.time() - t0, 1), "pt": pt, "ct": ct}
 
 
+def worse(con, volume, page, mode, text) -> bool:
+    """Is there a reading of this page already that holds more of its text layer? (II 450: the second
+    reading looped and replaced a better one.)"""
+    from .check import coverage, layers
+    row = con.execute("SELECT text FROM pages WHERE volume=? AND page=? AND mode=?", (volume, page, mode)).fetchone()
+    layer = layers(con, volume, page).get(page) if row and row[0] else None
+    return bool(layer) and coverage(text, layer) < coverage(row[0], layer)
+
+
 def save(con, volume, page, mode, res=None, err=None):
     with _lock:
+        if res and worse(con, volume, page, mode, res["text"]):
+            con.execute("UPDATE pages SET status='ok', attempts=attempts+1, updated=datetime('now') "
+                        "WHERE volume=? AND page=? AND mode=?", (volume, page, mode))
+            con.commit()
+            return
         if err:
             con.execute("UPDATE pages SET status='error', error=?, attempts=attempts+1, updated=datetime('now') "
                         "WHERE volume=? AND page=? AND mode=?", (err[:500], volume, page, mode))

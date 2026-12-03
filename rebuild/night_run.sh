@@ -30,6 +30,7 @@ pending() { $PY - "$1" <<'PY'
 import sqlite3, sys, os
 c = sqlite3.connect(os.path.expanduser("~/hbls_build/pages.db"))
 q = {"ocr": "SELECT COUNT(*) FROM pages WHERE mode='columns' AND status NOT IN ('ok','plate') AND attempts<3",
+     "unread": "SELECT COUNT(*) FROM pages WHERE mode='columns' AND status='pending'",
      "registered": "SELECT COUNT(*) FROM pages WHERE mode='columns'"}[sys.argv[1]]
 print(c.execute(q).fetchone()[0])
 PY
@@ -50,10 +51,12 @@ if [ -f "$B/staging.built" ]; then embed; exit 0; fi
 if [ "$(pending registered)" -lt 5777 ] || [ "$(pending ocr)" -gt 0 ]; then
   timeout -k 30 "$(left)" $PY -m rebuild.ocr run --all --mode columns --workers "$WORKERS"
   $PY -m rebuild.check        # plates, and pages to read once more (CPU only)
-  [ "$(left)" -gt 1800 ] && timeout -k 30 "$(left)" $PY -m rebuild.ocr run --all --mode columns --workers "$WORKERS" --retry
-  $PY -m rebuild.check
+  for _ in 1 2; do   # what is still truncated or suspect after that is used as it is
+    [ "$(left)" -gt 1800 ] && timeout -k 30 "$(left)" $PY -m rebuild.ocr run --all --mode columns --workers "$WORKERS" --retry
+    $PY -m rebuild.check
+  done
   $PY -m rebuild.ocr status
-  if [ "$(pending ocr)" -gt 0 ]; then echo "$(date -Is) OCR not finished, next night"; exit 0; fi
+  if [ "$(pending unread)" -gt 0 ]; then echo "$(date -Is) OCR not finished, next night"; exit 0; fi
 fi
 if [ -s "$B/reread_page.txt" ]; then   # pages whose reading by columns lost text (rebuild.check)
   timeout -k 30 "$(left)" $PY -m rebuild.ocr run --list "$B/reread_page.txt" --mode page --workers "$WORKERS"
@@ -75,7 +78,7 @@ PY
 )
 echo "$(date -Is) family articles left: $todo"
 if [ "$todo" -gt 20 ]; then exit 0; fi
-if [ ! -s "$B/hbls.staging.db" ] || [ "$B/structure.db" -nt "$B/hbls.staging.db" ]; then
+if [ ! -s "$B/hbls.staging.db" ] || [ "$B/structure.db" -nt "$B/hbls.staging.db" ] || [ "$B/articles.jsonl" -nt "$B/hbls.staging.db" ]; then
   V=${HBLS_DATA_VERSION:-$(date +%Y.%m)-ocr1}
   $PY -m rebuild.build --articles "$B/articles.jsonl" --out "$B/hbls.staging.db.tmp" --version "$V" \
     && mv "$B/hbls.staging.db.tmp" "$B/hbls.staging.db"

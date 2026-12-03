@@ -167,7 +167,7 @@ def build(articles: list[dict], out: Path, version: str, pages_db: Path | None):
             pos = text.find(anchor) if anchor else -1
             starts.append(pos if pos >= 0 else None)
         order = sorted(p for p in starts if p is not None)
-        unnumbered = 0
+        unnumbered, used = 0, {}
         for m, s in zip(mems, starts):
             nv = nr_value(m.get("nr"))
             if nv:
@@ -175,6 +175,9 @@ def build(articles: list[dict], out: Path, version: str, pages_db: Path | None):
             else:
                 unnumbered += 1
                 msid = f"{sid}#u{unnumbered}"
+            used[msid] = used.get(msid, 0) + 1   # the numbering starts again in every branch: #1, #1~2, #1~3
+            if used[msid] > 1:
+                msid = f"{msid}~{used[msid]}"
             e = None
             if s is not None:
                 later = [p for p in order if p > s]

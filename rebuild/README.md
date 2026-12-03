@@ -85,3 +85,12 @@ First staging build (02.12.2026) and what checking it showed, all invisible on t
 Still weak: the type of an article (bio, geo, tem, fam) is right for about four in five gold articles; a
 canton article that the cutter splits (LUZERN IV 759) is still a "family"; seven pages lack text and are
 read once more as whole pages (I 86, I 222, III 29, VI 497, VI 689, VII 176, VII 424).
+
+Second check (03.12.2026), against the live database and the word boxes of the text layer:
+- On 299 pages the two columns had been cut beside the gutter, through the words (VI 254: SCHONGAU lost, an
+  article "UER"). The gutter was the emptiest strip of ink; it now comes from the word boxes of the text layer.
+  These pages are read again, and a new reading replaces the old one only if it holds more of the text layer.
+- 4,983 member ids stood for several persons, because numbering starts again in each branch (HALLER#1 four
+  times). Repeats are now `#1~2`, `#1~3`. `hls_links.py` builds its own ids from the member number and does not
+  know this suffix yet.
+- An article whose line break the OCR lost after the signature before it (SEEGRÆBEN) is cut.
