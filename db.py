@@ -155,8 +155,12 @@ def set_db_path(path: str):
 
 @lru_cache(maxsize=100_000)
 def fold(s: str | None) -> str:
-    """For comparing names: SQLite folds only ASCII, so "Müller" never found MÜLLER; the print has Æ and Œ for Ä and Ö."""
-    return (s or "").casefold().replace("æ", "ä").replace("œ", "ö")
+    """For comparing names: SQLite folds only ASCII, so "Müller" never found MÜLLER; the print has Æ and Œ for Ä and Ö,
+    which the OCR also wrote as ÖE (KÖECHLIN)."""
+    s = (s or "").casefold()
+    for a, b in (("æ", "ä"), ("œ", "ö"), ("äe", "ä"), ("öe", "ö"), ("ae", "ä"), ("oe", "ö")):
+        s = s.replace(a, b)
+    return s
 
 
 @contextmanager
@@ -530,6 +534,9 @@ def _name_splits(query: str) -> list[tuple[str, str]]:
     for i in range(1, len(words)):
         out.append((" ".join(words[:i]), " ".join(words[i:])))
         out.append((" ".join(words[i:]), " ".join(words[:i])))
+    # "Adrian von Bubenberg" is the Adrian of BUBENBERG (HERREN VON)
+    out += [(g, f.split(None, 1)[1]) for g, f in out
+            if " " in f and f.split()[0].casefold() in ("von", "vom", "zu", "zum", "zur", "de", "di", "du", "da")]
     return out
 
 

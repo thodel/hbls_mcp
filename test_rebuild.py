@@ -338,3 +338,5 @@ def test_names_with_umlauts_are_found(rebuilt):
     assert {h["family_name"] for h in rebuilt.search_persons("kistler")} == {"KISTLER"}
     assert rebuilt.fold("MÜLLER") == rebuilt.fold("Müller") and rebuilt.fold("KŒCHLIN") == rebuilt.fold("Köchlin")
     assert rebuilt.get_article("Kläger", 4)["headword"] == "KLÆGER"
+    assert rebuilt.fold("KÖECHLIN") == rebuilt.fold("Koechlin") == rebuilt.fold("KŒCHLIN")
+    assert rebuilt.search_persons("Hermann von Kistler")[0]["birth_year"] == 1853
