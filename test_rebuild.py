@@ -315,3 +315,26 @@ def test_member_ids_are_unique_when_branches_number_anew(tmp_path, monkeypatch):
     build_mod.build([a], tmp_path / "o.db", "t", None)
     ids = [r[0] for r in sqlite3.connect(tmp_path / "o.db").execute("SELECT stable_id FROM members ORDER BY id")]
     assert ids == ["hbls-4-68-HALLER#1", "hbls-4-68-HALLER#2", "hbls-4-68-HALLER#1~2"]
+
+
+def test_long_articles_come_in_parts_and_headwords_in_any_case(rebuilt, monkeypatch):
+    monkeypatch.setattr(rebuilt, "ARTICLE_CHARS", 200)
+    whole, off = "", 0
+    while off is not None:
+        a = rebuilt.get_article("kistler", 4, off)
+        whole, off = whole + a["article_text"], a.get("next_offset")
+    assert len(whole) == a["text_total"] > 600 and whole.startswith("KISTLER.")
+    assert "next_offset" not in rebuilt.get_article("KLANX", 4) and "text_total" not in rebuilt.get_article("KLANX", 4)
+
+
+def test_family_members_are_paged_and_carry_no_repeated_review(rebuilt):
+    fam = rebuilt.get_family_members("KISTLER", 4)
+    assert [m["stable_id"] for m in rebuilt.get_family_members("KISTLER", 4, 3, 3)] == [m["stable_id"] for m in fam[3:6]]
+    assert all(m.get("review") in (None, True) for m in fam) and any(m.get("review") for m in fam)
+    assert isinstance(rebuilt.get_member(fam[0]["stable_id"])["review"], list)
+
+
+def test_names_with_umlauts_are_found(rebuilt):
+    assert {h["family_name"] for h in rebuilt.search_persons("kistler")} == {"KISTLER"}
+    assert rebuilt.fold("MÜLLER") == rebuilt.fold("Müller") and rebuilt.fold("KŒCHLIN") == rebuilt.fold("Köchlin")
+    assert rebuilt.get_article("Kläger", 4)["headword"] == "KLÆGER"

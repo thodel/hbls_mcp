@@ -86,14 +86,18 @@ db_module.set_db_path(DEFAULT_DB)
 INSTRUCTIONS = (
     "HBLS (Historisches Biographisches Lexikon der Schweiz | "
     "Dictionnaire Historique et Biographique de la Suisse), 8 Bände (1921–1934). "
-    "18,244 articles (davon 3,718 biographische), herausgegeben von der "
+    "Rund 21'700 Artikel und 68'000 Familienmitglieder, herausgegeben von der "
     "Allgemeinen Geschichtsforschenden Gesellschaft der Schweiz. "
-    "Vorgängerwerk des Historischen Lexikons der Schweiz (HLS)."
+    "Vorgängerwerk des Historischen Lexikons der Schweiz (HLS). "
+    "Der Text ist maschinell gelesen (OCR) und die Familienmitglieder sind maschinell ausgezeichnet: "
+    "vereinzelte Lesefehler und Fehlzuordnungen sind möglich, im Zweifel den Scan (pdf_url) prüfen. "
+    "Eine Person findet search_persons (\"Peter Kistler\"), eine Familie get_family_members, "
+    "die Textstelle zu einem Mitglied get_member."
 )
 
 mcp = MCPServer(
     name="HBLS",
-    version="1.0.0",
+    version="2.0.0",
     instructions=INSTRUCTIONS,
 )
 
@@ -140,9 +144,10 @@ def search(query: str, limit: int = 20) -> list[dict]:
 
 
 @mcp.tool()
-def get_article(headword: str, volume: int) -> dict:
-    """Fetch a full article by headword + volume number."""
-    r = db_module.get_article(headword.upper().strip(), volume)
+def get_article(headword: str, volume: int, offset: int = 0) -> dict:
+    """Fetch an article by headword + volume number. The few articles longer than 100,000 characters
+    (cantons) come in parts: while the answer has `next_offset`, pass it as `offset` for the next part."""
+    r = db_module.get_article(headword, volume, offset)
     if not r:
         return {"error": f"Article '{headword}' not found in volume {volume}."}
     return r
@@ -164,9 +169,10 @@ def list_volume(volume: int, limit: int = 100, offset: int = 0) -> list[dict]:
 
 
 @mcp.tool()
-def get_family_members(headword: str, volume: int) -> list[dict]:
-    """List all persons recorded under a family-article headword."""
-    return db_module.get_family_members(headword.upper().strip(), volume)
+def get_family_members(headword: str, volume: int, limit: int = 150, offset: int = 0) -> list[dict]:
+    """List the persons recorded under a family-article headword, in the order of the print, up to 150 at a
+    time (`offset` for the rest). On a rebuilt database each has `stable_id` for get_member, branch and offices."""
+    return db_module.get_family_members(headword, volume, limit, offset)
 
 
 @mcp.tool()
@@ -199,7 +205,7 @@ def search_bio(query: str, limit: int = 50) -> list[dict]:
 @mcp.tool()
 def get_pdf_url(headword: str, volume: int, page: int) -> dict:
     """Return the PDF URL for a specific article page."""
-    return db_module.get_pdf_url(headword.upper().strip(), volume, page)
+    return db_module.get_pdf_url(headword, volume, page)
 
 
 @mcp.tool()

@@ -10,6 +10,7 @@ import json
 import re
 import sqlite3
 from contextlib import contextmanager
+from functools import lru_cache
 from typing import Any
 
 import corpus          # sets MCP_ENV_PREFIX=HBLS before embeddings is imported
@@ -152,10 +153,17 @@ def set_db_path(path: str):
     vectorstore.clear_cache()
 
 
+@lru_cache(maxsize=100_000)
+def fold(s: str | None) -> str:
+    """For comparing names: SQLite folds only ASCII, so "Müller" never found MÜLLER; the print has Æ and Œ for Ä and Ö."""
+    return (s or "").casefold().replace("æ", "ä").replace("œ", "ö")
+
+
 @contextmanager
 def conn():
     con = sqlite3.connect(_DB_PATH)
     con.row_factory = sqlite3.Row
+    con.create_function("fold", 1, fold, deterministic=True)
     con.execute("PRAGMA query_only = ON")
     try:
         yield con
@@ -323,8 +331,40 @@ def search_articles(query: str, limit: int = 20) -> list[dict]:
         return _rows(c.execute(_LIKE_SQL, (like_pattern(query), limit)).fetchall())
 
 
-def get_article(headword: str, volume: int) -> dict | None:
+#: Characters of article_text in one answer: a client refuses results beyond about 150,000 characters, and the
+#: rebuilt canton articles run to 548,349 (GRAUBÜNDEN).
+ARTICLE_CHARS = 100_000
+
+
+def _stored_headword(c, headword: str, volume: int) -> str:
+    """The headword as the database spells it: "erlach, von" and "TINGERON, DE" are ERLACH, VON and TINGERON, de."""
+    h = (headword or "").strip()
+    for cand in (h, h.upper()):
+        if c.execute("SELECT 1 FROM articles WHERE headword=? AND volume=? LIMIT 1", (cand, volume)).fetchone():
+            return cand
+    for (x,) in c.execute("SELECT DISTINCT headword FROM articles WHERE volume=?", (volume,)):
+        if fold(x) == fold(h):
+            return x
+    return h
+
+
+def _page_text(result: dict, offset: int = 0) -> dict:
+    """The part of article_text from `offset`; says where to go on when there is more."""
+    text = result.get("article_text") or ""
+    offset = clamp_offset(offset)
+    if offset or len(text) > ARTICLE_CHARS:
+        end = offset + ARTICLE_CHARS
+        result["article_text"] = text[offset:end]
+        result["text_total"] = len(text)
+        result["text_offset"] = offset
+        if end < len(text):
+            result["next_offset"] = end
+    return result
+
+
+def get_article(headword: str, volume: int, offset: int = 0) -> dict | None:
     with conn() as c:
+        headword = _stored_headword(c, headword, volume)
         row = c.execute(
             "SELECT * FROM articles WHERE headword=? AND volume=?",
             (headword, volume)).fetchone()
@@ -335,7 +375,7 @@ def get_article(headword: str, volume: int) -> dict | None:
             "SELECT given, birth_year, death_year, member_n "
             "FROM members WHERE article_id=? ORDER BY member_n",
             (result["id"],)).fetchall())
-        return result
+        return _page_text(result, offset)
 
 
 def get_article_by_id(article_id: int) -> dict | None:
@@ -348,7 +388,7 @@ def get_article_by_id(article_id: int) -> dict | None:
             "SELECT given, birth_year, death_year, member_n "
             "FROM members WHERE article_id=? ORDER BY member_n",
             (result["id"],)).fetchall())
-        return result
+        return _page_text(result)
 
 
 def get_article_by_page(volume: int, page: int) -> dict | None:
@@ -363,7 +403,7 @@ def get_article_by_page(volume: int, page: int) -> dict | None:
             "SELECT given, birth_year, death_year, member_n "
             "FROM members WHERE article_id=? ORDER BY member_n",
             (result["id"],)).fetchall())
-        return result
+        return _page_text(result)
 
 
 def list_volume_articles(volume: int, limit: int = 100, offset: int = 0) -> list[dict]:
@@ -390,6 +430,8 @@ def volume_index(volume: int, limit: int = VOLUME_INDEX_LIMIT) -> dict:
             SELECT id, headword, volume, page, pdf_url
             FROM articles WHERE volume = ? ORDER BY page LIMIT ?
         """, (volume, limit)).fetchall())
+    while len(json.dumps(rows, ensure_ascii=False)) > 140_000:   # long headwords: stay under the result limit
+        rows = rows[:-25]
     out = {"volume": volume, "total": total, "returned": len(rows),
            "truncated": len(rows) < total, "articles": rows}
     if out["truncated"]:
@@ -419,8 +461,15 @@ def _decode(row: dict) -> dict:
     return {k: v for k, v in row.items() if v is not None or k not in _MEMBER_EXTRA}
 
 
-def get_family_members(headword: str, volume: int) -> list[dict]:
+#: Members in one answer of get_family_members (MÜLLER has 375)
+FAMILY_LIMIT = 150
+
+
+def get_family_members(headword: str, volume: int, limit: int = FAMILY_LIMIT, offset: int = 0) -> list[dict]:
+    """The members in the order of the print. Open questions about the article (`review`) are only flagged
+    here — they are the same list for every member — and spelled out by get_member."""
     with conn() as c:
+        headword = _stored_headword(c, headword, volume)
         rows = c.execute(f"""
             SELECT m.given, m.birth_year, m.death_year, m.member_n, {_member_select(c)},
                    a.headword, a.volume, a.page, a.pdf_url
@@ -428,9 +477,19 @@ def get_family_members(headword: str, volume: int) -> list[dict]:
             JOIN articles a ON a.id = m.article_id
             WHERE a.headword = ? COLLATE NOCASE AND a.volume = ?
             ORDER BY a.id, m.id
-            LIMIT ?
-        """, (headword, volume, MAX_LIMIT)).fetchall()
-    return [_decode(dict(r)) for r in rows]
+            LIMIT ? OFFSET ?
+        """, (headword, volume, clamp(limit, FAMILY_LIMIT, cap=FAMILY_LIMIT), clamp_offset(offset))).fetchall()
+    return [_brief(r) for r in rows]
+
+
+def _brief(row) -> dict:
+    """A member in a list: no empty offices and kinship, and the article's review notes only as a flag."""
+    d = {k: v for k, v in _decode(dict(row)).items() if not (k in ("offices", "kin") and not v)}
+    if d.get("review"):
+        d["review"] = True
+    if isinstance(d.get("offices"), list):
+        d["offices"] = [{k: v for k, v in o.items() if v is not None} if isinstance(o, dict) else o for o in d["offices"]]
+    return d
 
 
 def get_member(member_id: str) -> dict | None:
@@ -497,18 +556,18 @@ def search_persons(query: str, limit: int = 50) -> list[dict]:
         rows = []
         for given, fam in _name_splits(query):
             rows += c.execute(select + """
-                WHERE m.given LIKE ? ESCAPE '\\' AND a.headword LIKE ? ESCAPE '\\'
+                WHERE fold(a.headword) LIKE ? ESCAPE '\\' AND fold(m.given) LIKE ? ESCAPE '\\'
                 ORDER BY a.headword, m.id LIMIT ?
-            """, (like_pattern(given)[1:], like_pattern(fam.upper())[1:], limit)).fetchall()
+            """, (like_pattern(fold(fam))[1:], like_pattern(fold(given))[1:], limit)).fetchall()
         if not rows:
             rows = c.execute(select + """
-                WHERE m.given LIKE ? ESCAPE '\\' OR a.headword LIKE ? ESCAPE '\\'
-                ORDER BY a.headword, m.given
-                LIMIT ?
-            """, (like_pattern(query), like_pattern(query), limit)).fetchall()
+                WHERE fold(m.given) LIKE ?1 ESCAPE '\\' OR fold(a.headword) LIKE ?1 ESCAPE '\\'
+                ORDER BY fold(a.headword) != ?2, a.headword, m.given
+                LIMIT ?3
+            """, (like_pattern(fold(query)), fold(query).strip(), limit)).fetchall()
     seen, out = set(), []
     for r in rows:
-        d = _decode(dict(r))
+        d = _brief(r)
         k = (d["family_name"], d["volume"], d.get("stable_id") or (d["forename"], d["member_n"], d["page"]))
         if k not in seen:
             seen.add(k)
@@ -535,10 +594,10 @@ def search_bio(query: str, limit: int = 50) -> list[dict]:
             FROM members m
             JOIN articles a ON a.id = m.article_id
             WHERE a.category = 'bio'
-              AND (a.headword LIKE ?1 ESCAPE '\\' OR m.given LIKE ?1 ESCAPE '\\')
+              AND (fold(a.headword) LIKE ?1 ESCAPE '\\' OR fold(m.given) LIKE ?1 ESCAPE '\\')
             ORDER BY a.headword, m.birth_year
             LIMIT ?2
-        """, (like_pattern(query), clamp(limit, 50))).fetchall()
+        """, (like_pattern(fold(query)), clamp(limit, 50))).fetchall()
     return _rows(rows)
 
 
@@ -546,6 +605,7 @@ def search_bio(query: str, limit: int = 50) -> list[dict]:
 
 def get_pdf_url(headword: str, volume: int, page: int) -> dict:
     with conn() as c:
+        headword = _stored_headword(c, headword, volume)
         row = c.execute(
             "SELECT pdf_url, volume, page FROM articles "
             "WHERE headword=? AND volume=? AND page=?",

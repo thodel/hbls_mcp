@@ -4,7 +4,7 @@ Model Context Protocol (MCP) server for the **Historisches Biographisches Lexiko
 
 ## Corpus
 
-- **18,244 articles** (3,718 biographies), 19,707 persons
+- About **21,700 articles** and 68,000 family members (rebuilt from the scans in December 2026, see `rebuild/`)
 - 8 volumes covering Swiss history, families, geography, and topics
 - Source PDF: [digibern.ch](https://www.digibern.ch/katalog/historisch-biographisches-lexikon-der-schweiz)
 - Predecessor to the [Historisches Lexikon der Schweiz (HLS)](https://hls-dhs-ddsg.ch)
@@ -40,10 +40,10 @@ without a `type` is read as a stdio server and skipped.
 |------|-------------|
 | `corpus_stats` | Corpus summary: article/member counts, text size, volumes, `data_version` |
 | `search` | FTS5 full-text search across headwords + article text |
-| `get_article` | Full article by headword + volume |
+| `get_article` | Article by headword + volume; beyond 100,000 characters in parts (`offset`, `next_offset`) |
 | `get_article_by_page` | Article at a given volume + page |
 | `list_volume` | Paginated list of all articles in a volume |
-| `get_family_members` | All persons listed under a family article |
+| `get_family_members` | Persons listed under a family article, 150 at a time (`limit`, `offset`) |
 | `search_persons` | Search persons by forename or family name, or both ("Peter Kistler", "Kistler, Peter") |
 | `get_member` | One family member by stable id: years, branch, offices, kinship, passage (rebuilt database) |
 | `search_bio` | Search biographies only (bio category) |
