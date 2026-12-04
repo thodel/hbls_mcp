@@ -113,7 +113,8 @@ def text_hash(a: dict) -> str:
 def is_place(a: dict) -> bool:
     """A place, river, canton: it cites the Geographisches Lexikon at once ("LUZERN (Stadt und Kanton. S. *GLS*)").
     The mayors and abbots it lists are not members of a family LUZERN."""
-    return a.get("kind") == "place" or bool(re.search(r"\bGLS\b", a["text"][:200]))
+    return a.get("kind") == "place" or bool(
+        re.search(r"\bGLS\b", a["text"][:200]) or re.match(r"(?:\*\s+)?\*\*[^*]+\*\*[\s.,*]*\(Kte?\. ", a["text"]))
 
 
 def is_family(a: dict) -> bool:

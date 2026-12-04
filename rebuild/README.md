@@ -82,10 +82,6 @@ First staging build (02.12.2026) and what checking it showed, all invisible on t
 | Member P / R / F1 | 0.92 / 0.93 / 0.93 | **0.96 / 0.93 / 0.95** |
 | Both life years right | 96 % | 96 % |
 
-Still weak: the type of an article (bio, geo, tem, fam) is right for about four in five gold articles; a
-seven pages lack text and are
-read once more as whole pages (I 86, I 222, III 29, VI 497, VI 689, VII 176, VII 424).
-
 Second check (03.12.2026), against the live database and the word boxes of the text layer:
 - On 299 pages the two columns had been cut beside the gutter, through the words (VI 254: SCHONGAU lost, an
   article "UER"). The gutter was the emptiest strip of ink; it now comes from the word boxes of the text layer.
@@ -103,3 +99,10 @@ Third check (04.12.2026), after going live, through the questions of the Swiss H
   (195,000 characters) ran on under the family VYU. 27 such pages are put in order (`segment.letter_change`).
 - HÆNGG between HÖGGER and HÖRBST is HÖNGG: 24 headwords with Œ read as Æ are put right by the alphabet.
 - `build.py --ids-from` keeps the numeric ids of an earlier build.
+- The type of an article was right for 120 of 146 gold articles: the rules had stripped the star of the birth date
+  ("* 21. II. 1858") with the italics. Now 140 of 146 (the rules were written with these articles in view; a random
+  sample of 45 changed types was right throughout).
+- In a few columns the OCR set no headword bold (II 611 CLAPARÈDE, II 485 BUXTORF, many pages of VIII): 70 or so
+  articles had been part of the one before. They are cut where the alphabet confirms them (`segment.unbolded`).
+- I 86, VII 176 and VII 424 are complete: the first shows a printed indulgence whose Latin text is in the text layer,
+  the other two are taken from the whole-page reading. VI 689 is a map.

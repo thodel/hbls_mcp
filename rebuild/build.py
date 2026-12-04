@@ -123,7 +123,7 @@ def build(articles: list[dict], out: Path, version: str, pages_db: Path | None, 
         text = plain(a["text"])
         typ = a["type"]
         res = None if is_place(a) else structured.get(text_hash(a))   # by text, never by headword and page
-        if res and res["members"] and typ not in ("verweis",) and a.get("kind") != "topic":
+        if res and typ != "verweis" and a.get("kind") != "topic" and len(res["members"]) >= (3 if typ == "bio" else 1):
             typ = "fam"
         cat = "tem" if typ == "verweis" else typ
         num = old_ids.get(sid)
@@ -139,7 +139,7 @@ def build(articles: list[dict], out: Path, version: str, pages_db: Path | None, 
              sid, a["pdf_page"], a.get("printed_page"), a.get("column"), typ, a.get("target"),
              json.dumps(a["flags"], ensure_ascii=False) if a["flags"] else None, version))
         art_id = cur.lastrowid
-        if typ == "bio":
+        if typ == "bio" and not (res and res["members"]):
             p = bio_person(a)
             if p:
                 con.execute("INSERT INTO members (article_id, given, birth_year, death_year, member_n, stable_id, "

@@ -400,3 +400,53 @@ def test_the_corrections_file_is_well_formed():
     assert kind[(3, 259, "FREIBURG")] == "place" and kind[(8, 117, "MALEREI (DIE)")] == "topic"
     assert (2, 154, "DER ALTE ZÜRICHKRIEG") in merge and rename[(7, 490, "GARTNER")] == "WEINGARTNER"
     assert len(merge) > 100 and not merge & set(rename)
+
+
+@pytest.mark.parametrize("headword, text, typ", [
+    ("HILGARD", "**HILGARD.** KARL EMIL, aus Nordamerika, * 21. II. 1858 in Zürich, Bauingenieur.", "bio"),
+    ("ALBERTI", "**ALBERTI,** GIOACHIMO, von Bormio, 1595-1673, Podestà.", "bio"),
+    ("KONON", "**KONON** (CUNO, CONON), Bischof von Sitten, nahm 1179 teil.", "bio"),
+    ("BASSUS", "**BASSUS.** Familie. Siehe **BASSO**.", "verweis"),
+    ("APPENTEGGER, HANS", "**APPENTEGGER, HANS**. Siehe **ALLEMANN** (Bern) Nr. 2.", "verweis"),
+    ("CLINDY", "**CLINDY** (Kt. Waadt, Bez. Yverdon). Vorstadt von Yverdon.", "geo"),
+    ("BUWIX, VON", "**BUWIX**, von. Adeliges Ministerialengeschlecht des Klosters Pfäfers.", "fam"),
+    ("SEVOGEL", "**SEVOGEL.** † vornehme Achtburgerfamilie der Stadt Basel. — HANS, 1400-1450, des Rats.", "fam"),
+    ("THURGAUER ZEITUNG", "**THURGAUER ZEITUNG.** Tageszeitung, welche 1798-1803 als Wochenblatt erschien.", "tem"),
+])
+def test_article_types(headword, text, typ):
+    assert segment.guess_type(headword, text)[0] == typ
+
+
+def test_namesakes_are_listed_and_reached_by_stable_id(tmp_path, monkeypatch):
+    import db as db_module
+    monkeypatch.setattr(build_mod, "struct_connect", lambda: structure.connect(tmp_path / "s.db"))
+    mk = lambda p, t: {"volume": 1, "pdf_page": p, "printed_page": p, "column": 1, "headword": "ABT", "type": "fam",  # noqa: E731
+                       "flags": [], "target": None, "text": f"**ABT.** Familie der Stadt {t}."}
+    build_mod.build([mk(95, "Bern"), mk(96, "Zug")], tmp_path / "n.db", "t", None)
+    db_module.set_db_path(str(tmp_path / "n.db"))
+    a = db_module.get_article("Abt", 1)
+    assert "Bern" in a["article_text"] and [n["stable_id"] for n in a["namesakes"]] == ["hbls-1-96-ABT"]
+    assert "Zug" in db_module.get_article("hbls-1-96-ABT", 1)["article_text"]
+    assert db_module.get_article("hbls-1-97-ABT", 1) is None
+
+
+def test_a_family_from_a_place_is_still_a_family():
+    fam = {"type": "fam", "headword": "BIGLER", "text": "**BIGLER.** Familie aus Worb (Kt. Bern). — 1. CHRISTIAN, * 1802."}
+    place = {"type": "geo", "headword": "BUTTENBERG", "text": "**BUTTENBERG** (Kt. Luzern, Amt Sursee). Twing."}
+    assert structure.is_family(fam) and structure.is_place(place) and not structure.is_place(fam)
+
+
+def test_a_column_without_bold_headwords_is_still_cut(monkeypatch):
+    monkeypatch.setattr(segment, "STOPLIST", set())
+    con = _volume({611: "[HEADER] 594 CLAPARÈDE\n[COL 1]\n**CLANX.** Ehemalige Burg, an die Ramsch-\n"
+                        "[COL 2]\nCLAPARÈDE. Aus dem Languedoc stammende Familie. — 1. CLAUDE. [C. R.]\n"
+                        "JEAN, sein Bruder, † 1750."}, 2)
+    a = segment.segment_volume(con, 2, "columns")
+    assert [x["headword"] for x in a] == ["CLANX", "CLAPARÈDE"] and "JEAN, sein Bruder" in a[1]["text"]
+
+
+def test_a_single_plain_headword_between_bold_ones(monkeypatch):
+    monkeypatch.setattr(segment, "STOPLIST", set())
+    con = _volume({485: "[COL 1]\n**BUWIL** (Kt. Bern). Weiler. [L. J.]\nBUXTORF. Aus Camen eingewandert. [C. Ro.]\n"
+                        "HANS, sein Sohn. [C. Ro.]\nJOHANN, † 1629.\n**BUZIO.** Maler."}, 2)
+    assert [x["headword"] for x in segment.segment_volume(con, 2, "columns")] == ["BUWIL", "BUXTORF", "BUZIO"]

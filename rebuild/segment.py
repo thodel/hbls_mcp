@@ -99,24 +99,42 @@ def join(prev: str, nxt: str) -> str:
     return prev + " " + nxt
 
 
-_SIEHE = re.compile(r"^[^.]{0,120}?\bSiehe\s+(?:auch\s+)?([A-ZÄÖÜÆŒ][\wÄÖÜÆŒäöüæœ' \-]+?)(?:[.,;]|$)")
-_GEO = re.compile(r"\b(Gem\.|Gemeinde|Dorf|Pfarrdorf|Weiler|Bez\.|Bezirk|Burg|Burgruine|Schloss|Kloster|Fluss|"
+_SIEHE = re.compile(r"\b[Ss]iehe\s+(?:auch\s+|unter\s+|Art\.\s+)?(?:\*\s*)?([A-ZÄÖÜÆŒ][\wÄÖÜÆŒäöüæœ' \-]+?)(?:[.,;()]|$)")
+_GEO = re.compile(r"\b(Gem\.|Gemeinde|Dorf|Pfarrdorf|Weiler|Bez\.|Bezirk|Burg|Burgruine|Schloss|\w*[Kk]loster|Fluss|Bach|Vorstadt|"
                   r"Berg|Pass|See|Alp|Tal|Stadt|Hauptort|Kanton|Kreis|Herrschaft|Landvogtei|Vogtei|Ortschaft)\b|GLS")
-_FAM = re.compile(r"\b(Geschlecht|Geschlechter|Familie|Familien|Bürgergeschlecht|Burgergeschlecht)\b")
-_BIOSTART = re.compile(r"^\s*[,]?\s*(?:[A-ZÄÖÜ][a-zäöüé]+|[A-ZÄÖÜ]{2,})\b.{0,60}?[*†]\s*\d{3,4}")
+_FAM = re.compile(r"geschlecht(?:e|er|es|ern)?\b|\bGe-?\s?schlecht(?:er)?\b|familien?(?:name)?\b|\bMinisterialen?\b|\bDienstmannen\b|"
+                  r"\bFreiherren\b|\bFreie Herren\b|\bLandleute\b|\bEdelknechte\b", re.I)
+_PLACE_START = re.compile(r"^[\s.,]*(?:\([^()]{0,60}\)[\s.,]*)?\((?:Kte?\.|s\. GLS|S\. GLS)")
+# a birth or death with a date, or two life years: "* 21. II. 1858", "† 1528", "von Bormio, 1595-1673," but not "welche 1798-1803 als"
+_LIFE = re.compile(r"[*†]\s*(?:ca\.?\s*|um\s+|vor\s+|nach\s+|gegen\s+)?(?:in \w+ )?\d|,\s*1\d{3}\s*-\s*(?:†\s*)?1\d{3}(?=[,.;])")
+_OFFICE = re.compile(r"^[\s,.]*(?:\([^()]{0,60}\)[\s,.]*)?(?:(?:oder|gen\.|genannt)\s+[A-ZÄÖÜ]+[\s,.]*)?"
+                     r"(Bischof|Erzbischof|Abt|Aebtissin|Äbtissin|König|Königin|Kaiser|Kaiserin|Papst|Magister|Chorherr|Propst|Maler|Goldschmied)\b")
+_PARTICLE_ONLY = re.compile(rf"^(?:{_PARTICLE})(?:\s+(?:{_PARTICLE}))?$")
 
 
 def guess_type(headword: str, text: str) -> tuple[str, str | None]:
     m = re.match(r"^(?:\*\s+)?\*\*.+?\*\*", text)
     body = text[m.end():] if m else text
-    head = re.sub(r"\*", "", body[:220])
-    m = _SIEHE.match(head)
-    if m and len(body) < 160:
+    # without bold and italics, but with the star of a birth date
+    head = re.sub(r"(?<![*\w])\*(?![\s\d*])([^*\n]{1,120}?)(?<!\s)\*(?!\*)", r"\1", body[:400].replace("**", "").replace("_", ""))
+    m = _SIEHE.search(head)
+    if m and len(body) < 130:
         return "verweis", clean_headword(m.group(1)).upper()
-    if _FAM.search(head[:160]):
-        return "fam", None
-    if "," in headword or _BIOSTART.match(head):
+    given = headword.split(",", 1)[1].strip() if "," in headword else ""
+    if _PLACE_START.match(head) or re.search(r"\bGLS\b", head[:200]):
+        return "geo", None
+    life = _LIFE.search(head[:260])
+    fam = _FAM.search(head[:160])
+    dash = head.find(" — ")
+    first = life is not None and (dash < 0 or life.start() < dash)   # the life stands before any list of members
+    if first and not (fam and fam.start() < 40) and not re.match(r"^[\s.,]*\d", head):
         return "bio", None
+    if fam:
+        return "fam", None
+    if _OFFICE.match(head):
+        return "bio", None
+    if given:
+        return ("fam" if _PARTICLE_ONLY.match(given) else "bio"), None
     if _GEO.search(head[:160]):
         return "geo", None
     return "tem", None
@@ -146,6 +164,7 @@ def lis_flags(keys: list[str]) -> set[int]:
 
 # the last page of articles where back matter follows: VII closing word, VIII closing word and systematic register
 BODY_END = {7: 825, 8: 215}
+ADDENDA = 202   # volume VIII: last-minute additions after this page, out of order by nature
 _CONTINUED = re.compile(r"^\s*\(Fortsetzung\.?\)\s*$")
 _VOLUME_END = re.compile(r"^(?:ENDE DES\s+)?[A-ZÄÖÜ]{0,8}TEN BANDES\.$")
 
@@ -186,6 +205,45 @@ def _initial(ln: str) -> str | None:
     """First letter of the headword a line opens with."""
     m = _HEAD.match(ln)
     return key(clean_headword(m.group(1)))[:1] or None if m and is_headword(m.group(1)) else None
+
+
+_PLAIN_HEAD = re.compile(r"^(\*\s+)?([A-ZÄÖÜÆŒÈÉÊËÀÂÇÔ][A-ZÄÖÜÆŒÈÉÊËÀÂÇÔ'\-]{2,}(?:(?:, | )[A-ZÄÖÜÆŒÈÉÊËÀÂÇÔ'\-]{2,})*)(\.(?= )|,(?= )|(?= \())")
+
+
+_PAGE_HEADS = re.compile(r"^\[HEADER\](.*)$|^\[COL \d\]\n([A-ZÄÖÜÆŒÈÉ ,\d-]{4,40})$", re.M)   # running heads, also stray ones
+PLAIN = "\x00"   # marks a headword the OCR did not set bold: dropped again if it falls out of alphabetical order
+
+
+def unbolded(lines: list[tuple[int, str]], running: str) -> list[tuple[int, str]]:
+    """A column in which the OCR wrote no headword bold although articles begin there (II 611: CLAPARÈDE stood inside
+    CLANX). A paragraph opening in capitals after the end of another is a headword if its first three letters are
+    those of the running head or of a headword on the page, or lie between two of them."""
+    heads = [key(clean_headword(m.group(1))) for _, ln in lines if (m := _HEAD.match(ln)) and is_headword(m.group(1))]
+    known = sorted({h[:3] for h in heads + [key(w) for w in re.findall(r"[A-ZÄÖÜÆŒÈÉ]{3,}", running)] if len(h) >= 3})
+    out = list(lines)
+    for col in {c for c, _ in lines}:
+        idx = [i for i, (c, _) in enumerate(lines) if c == col]
+        bold = {i: key(clean_headword(m.group(1))) for i in idx if (m := _HEAD.match(lines[i][1])) and is_headword(m.group(1))}
+        if not known:
+            continue
+        for i in idx:
+            m = _PLAIN_HEAD.match(lines[i][1])
+            rest = lines[i][1][m.end():].strip() if m else ""
+            if not m or not is_headword(m.group(2)) or re.match(r"(?:KANTON|DIE|DER|DAS|[IVX]+)\b", m.group(2)) \
+                    or "MÜNZEN" in m.group(2) or re.fullmatch(r"\([^()]*\)?", rest):   # sub-heading, legend, running head
+                continue
+            k, before = key(m.group(2))[:3], lines[i - 1][1].rstrip() if i else ""
+            if bold:   # a single one among bold headwords (BUXTORF): after a signature and between its neighbours
+                full = key(m.group(2))
+                lo = next((bold[j] for j in range(i, -1, -1) if j in bold), None)
+                hi = next((bold[j] for j in range(i, len(lines)) if j in bold), None)
+                fits = bool(lo) and lo < full and lo[:2] == full[:2] and (hi is None or full < hi) \
+                    and (before.endswith("]") or re.search(r"Siehe [^.]{2,30}\.$", before))
+            else:
+                fits = (k in known or known[0] < k < known[-1]) and (i == idx[0] or before.endswith(("]", ".")))
+            if fits:
+                out[i] = (col, f"{PLAIN}{m.group(1) or ''}**{m.group(2)}{m.group(3)}**{lines[i][1][m.end():]}")
+    return out
 
 
 def letter_change(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -280,7 +338,9 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
             printed = last_printed + (pdf_page - last_pdf)  # plates have no number; text pages count on
         if printed is not None:
             last_printed, last_pdf = printed, pdf_page
-        lines = letter_change(lines)
+        lines = unbolded(lines, " ".join(a or b for a, b in _PAGE_HEADS.findall(text or "")))
+        plain = {ln[1:] for _, ln in lines if ln.startswith(PLAIN)}
+        lines = letter_change([(c, ln.removeprefix(PLAIN)) for c, ln in lines])
         for i, (col, ln) in enumerate(lines):
             m = _HEAD.match(ln)
             if _VOLUME_END.match(ln) or (m and _CONTINUED.match(m.group(2))):
@@ -299,6 +359,8 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
                     hw = new
                 cur = {"volume": volume, "pdf_page": pdf_page, "printed_page": printed, "column": col,
                        "headword": hw, "text": ln, "flags": []}
+                if ln in plain:
+                    cur["plain"] = True
                 arts.append(cur)
                 continue
             if cur is None:  # front matter before the first article
@@ -309,6 +371,16 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
                 cur["text"] = join(cur["text"], ln)  # continuation over a page or column break
             else:
                 cur["text"] += "\n" + ln
+    keys = [key(a["headword"]) for a in arts]
+    late = [i for i in sorted(lis_flags(keys), reverse=True)
+            if i and arts[i].get("plain") and not (volume == 8 and arts[i]["pdf_page"] > ADDENDA)]
+    for i in late:   # a sub-heading after all ("GERICHTSWESEN" in BADEN)
+        a = arts.pop(i)
+        arts[i - 1]["text"] += "\n" + re.sub(r"^((?:\*\s+)?)\*\*(.+?)\*\*", r"\1\2", a["text"])
+        arts[i - 1]["flags"] += a["flags"]
+    for a in arts:
+        if a.pop("plain", None):
+            a["flags"].append("headword-not-bold")
     keys = [key(a["headword"]) for a in arts]
     if fix_oe(arts, lis_flags(keys)):
         keys = [key(a["headword"]) for a in arts]
