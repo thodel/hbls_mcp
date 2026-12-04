@@ -450,3 +450,25 @@ def test_a_single_plain_headword_between_bold_ones(monkeypatch):
     con = _volume({485: "[COL 1]\n**BUWIL** (Kt. Bern). Weiler. [L. J.]\nBUXTORF. Aus Camen eingewandert. [C. Ro.]\n"
                         "HANS, sein Sohn. [C. Ro.]\nJOHANN, † 1629.\n**BUZIO.** Maler."}, 2)
     assert [x["headword"] for x in segment.segment_volume(con, 2, "columns")] == ["BUWIL", "BUXTORF", "BUZIO"]
+
+
+@pytest.mark.parametrize("headword, text, given", [
+    ("DEDEKIND", "**DEDEKIND,** JULIUS WILHELM, * 1831 in Braunschweig, Dr. phil.", "Julius Wilhelm"),
+    ("BAHNMAIER", "**BAHNMAIER**, Joh. Christoph, * 23. X. 1834 in Basel.", "Joh. Christoph"),
+    ("HEIMONIUS", "**HEIMONIUS,** Abt von St. Maurice, wurde gegen 830 Bischof.", "Heimonius"),
+    ("HILGARD", "**HILGARD.** KARL EMIL, aus Nordamerika, * 21. II. 1858.", "Karl Emil"),
+])
+def test_the_person_of_a_biography(headword, text, given):
+    assert build_mod.bio_person({"headword": headword, "text": text})["given"] == given
+
+
+def test_oe_written_twice():
+    assert segment.clean_headword("KÖECHLIN.") == "KÖCHLIN" and segment.clean_headword("DŒERFLINGEN") == "DŒRFLINGEN"
+    assert segment.clean_headword("POET, MICHAEL") == "POET, MICHAEL"
+    assert segment.clean_headword("STÆEL") == "STÆEL"
+
+
+def test_the_life_years_of_a_biography():
+    p = build_mod.bio_person({"headword": "ALBERTI", "text": "**ALBERTI,** GIOACHIMO, von Bormio, 1595-1673, Podestà."})
+    assert (p["given"], p["birth"], p["death"]) == ("Gioachimo", 1595, 1673)
+    assert build_mod.bio_person({"headword": "ALBRECHT II", "text": "**ALBRECHT II.**, Herzog, * 1298, † 1358."})["given"] == "Albrecht II"

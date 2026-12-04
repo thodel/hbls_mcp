@@ -53,6 +53,7 @@ def caps_share(s: str) -> float:
 
 def clean_headword(h: str) -> str:
     h = h.strip().rstrip(".,:;").strip()
+    h = re.sub(r"([ÄÖÆŒ])E(?=[^AEIOUÄÖÜ\s,][A-ZÄÖÜ])", r"\1", h)   # the ligature Œ read as Ö and E (KÖECHLIN), not STAËL
     return re.sub(r"\s+", " ", h)
 
 

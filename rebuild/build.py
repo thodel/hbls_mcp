@@ -84,9 +84,34 @@ def plain(text: str) -> str:
     return t
 
 
+_GIVEN = re.compile(r"^[\s,.]*(?:\([^)]*\)[\s,.]*)?([^\W\d_][^,;()*†:\d.]{0,40}?)\.?\s*(?:[,;(*†]|\.\s)")
+_NAME_PARTICLES = {"von", "der", "de", "di", "du", "del", "della", "la", "le", "van", "des", "zu", "zum", "gen.", "dit"}
+_TITLES = {"abt", "bischof", "erzbischof", "könig", "kaiser", "papst", "herzog", "graf", "magister", "chorherr", "propst", "maler", "goldschmied",
+           "äbtissin", "aebtissin", "königin", "kaiserin", "name", "sohn", "tochter", "freiherr", "baron", "ritter", "dr", "prof", "familie"}
+
+
+def given_from_text(a: dict) -> str:
+    """The forename where it follows the headword ("DEDEKIND, JULIUS WILHELM, * 1831"); the headword itself where
+    it is the name ("HEIMONIUS, Abt von St. Maurice")."""
+    body = plain(a["text"])
+    body = body[len(a["headword"]):] if body.startswith(a["headword"]) else re.sub(r"^\S+", "", body, count=1)
+    m = _GIVEN.match(re.sub(r"\b([A-ZÄÖÜ][a-zäöü]{0,4})\.(?=\s[A-ZÄÖÜ])", r"\1·", body[:60]) + body[60:])   # Joh. Christoph
+    words = m.group(1).replace("·", ".").split() if m else []
+    ok = bool(words) and words[0].lower() not in _NAME_PARTICLES and words[0].lower().rstrip(".") not in _TITLES \
+        and all(w[0].isupper() or w.lower() in _NAME_PARTICLES for w in words) and len(words) <= 6
+    name = proper(" ".join(words)) if ok else proper(re.split(r"[,(]", a["headword"])[0].strip())
+    return re.sub(r"\b[IVX][ivx]+\b", lambda m: m.group(0).upper(), name)   # Albrecht II
+
+
 def bio_person(a: dict) -> dict | None:
     if "," not in a["headword"]:
-        return None
+        from .members import years
+        body = plain(a["text"])
+        b, d = years(body[:400])
+        m = re.search(r",\s*(1\d{3})\s*-\s*(?:†\s*)?(1\d{3})(?=[,.;])", body[:260])   # "von Bormio, 1595-1673,"
+        if m and b is None and d is None:
+            b, d = int(m.group(1)), int(m.group(2))
+        return {"nr": None, "given": given_from_text(a), "birth": b, "death": d}
     given = a["headword"].split(",", 1)[1].strip()
     if not given or given.upper() in ("VON", "DE", "DI", "DE LA"):
         return None
