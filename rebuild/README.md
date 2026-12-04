@@ -83,7 +83,7 @@ First staging build (02.12.2026) and what checking it showed, all invisible on t
 | Both life years right | 96 % | 96 % |
 
 Still weak: the type of an article (bio, geo, tem, fam) is right for about four in five gold articles; a
-canton article that the cutter splits (LUZERN IV 759) is still a "family"; seven pages lack text and are
+seven pages lack text and are
 read once more as whole pages (I 86, I 222, III 29, VI 497, VI 689, VII 176, VII 424).
 
 Second check (03.12.2026), against the live database and the word boxes of the text layer:
@@ -94,3 +94,12 @@ Second check (03.12.2026), against the live database and the word boxes of the t
   times). Repeats are now `#1~2`, `#1~3`. `hls_links.py` builds its own ids from the member number and does not
   know this suffix yet.
 - An article whose line break the OCR lost after the signature before it (SEEGRÆBEN) is cut.
+
+Third check (04.12.2026), after going live, through the questions of the Swiss History Bot:
+- Sub-headings set like headwords had split the long articles: 286,000 characters of BERN stood under "DER ALTE
+  ZÜRICHKRIEG". `corrections.tsv` lists them (checked against alphabetical order and the running heads), with
+  misread headwords (GARTEN -> WEINGARTEN) and the cantons and subjects that are no families.
+- Where a new letter begins, the old one ends above it over both columns. Read column by column, the canton WAADT
+  (195,000 characters) ran on under the family VYU. 27 such pages are put in order (`segment.letter_change`).
+- HÆNGG between HÖGGER and HÖRBST is HÖNGG: 24 headwords with Œ read as Æ are put right by the alphabet.
+- `build.py --ids-from` keeps the numeric ids of an earlier build.

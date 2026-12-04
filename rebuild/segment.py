@@ -163,6 +163,76 @@ def split_openings(ln: str) -> list[str]:
     return out + [ln[start:]]
 
 
+# Sub-headings set like headwords ("DER ALTE ZÜRICHKRIEG" inside BERN) and headwords the OCR misread, checked by
+# hand against alphabetical order and running heads: merge|rename|place|topic, volume, pdf page, headword, new headword
+CORRECTIONS = HERE / "corrections.tsv"
+
+
+def corrections(path: Path = CORRECTIONS) -> tuple[set[tuple], dict[tuple, str], dict[tuple, str]]:
+    merge, rename, kind = set(), {}, {}
+    for ln in path.read_text().splitlines() if path.exists() else []:
+        if ln.strip() and not ln.startswith("#"):
+            what, v, p, hw, *new = ln.split("\t")
+            if what == "merge":
+                merge.add((int(v), int(p), hw))
+            elif what in ("place", "topic"):
+                kind[(int(v), int(p), hw)] = what
+            else:
+                rename[(int(v), int(p), hw)] = new[0]
+    return merge, rename, kind
+
+
+def _initial(ln: str) -> str | None:
+    """First letter of the headword a line opens with."""
+    m = _HEAD.match(ln)
+    return key(clean_headword(m.group(1)))[:1] or None if m and is_headword(m.group(1)) else None
+
+
+def letter_change(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Reading order of a page on which a new letter begins. The old letter ends over both columns, the new one
+    starts below it over both columns, so the order is left top, right top, left bottom, right bottom — not column
+    by column (VII 332: the canton WAADT ran on under the family VYU)."""
+    left, right = [x for x in lines if x[0] == 1], [x for x in lines if x[0] == 2]
+    li, ri = [_initial(ln) for _, ln in left], [_initial(ln) for _, ln in right]
+    olds = [c for c in li + ri if c]
+    if not olds:
+        return lines
+    new = max(olds)
+    old = chr(ord(new) - 1)
+    if new not in li or old not in ri or any(c not in (old, new) for c in olds):
+        return lines
+    cut = li.index(new)
+    if old in li[cut:]:
+        return lines
+    last = max(i for i, c in enumerate(ri) if c == old)
+    if new in ri[:last]:
+        return lines
+    j = next((i for i in range(last + 1, len(right)) if right[i][1].strip(" *.") == new.upper() or ri[i] == new
+              or right[i - 1][1].rstrip().endswith("]")), len(right))
+    bottom = right[j + 1:] if j < len(right) and right[j][1].strip(" *.") == new.upper() else right[j:]
+    if cut and left[cut - 1][1].strip(" *.") == new.upper():   # the big initial above the new letter
+        left, cut = left[:cut - 1] + left[cut:], cut - 1
+    return left[:cut] + right[:j] + left[cut:] + bottom
+
+
+def fix_oe(arts: list[dict], flagged: set[int]) -> int:
+    """HÆNGG between HÖGGER and HŒRBST is HŒNGG: the OCR took the ligature Œ for Æ."""
+    n = 0
+    for i in sorted(flagged):
+        hw = arts[i]["headword"]
+        if not re.match(r"^[A-ZÄÖÜ][ÆÄ]", hw):
+            continue
+        lo = next((key(arts[j]["headword"])[:2] for j in range(i - 1, -1, -1) if j not in flagged), "")
+        hi = next((key(arts[j]["headword"])[:2] for j in range(i + 1, len(arts)) if j not in flagged), "zz")
+        new = hw[0] + "Ö" + hw[2:].removeprefix("E")
+        if lo <= key(new)[:2] <= hi and not lo <= key(hw)[:2] <= hi:
+            arts[i]["text"] = arts[i]["text"].replace(hw.split(",")[0], new.split(",")[0], 1)
+            arts[i]["headword"] = new
+            arts[i]["flags"].append(f"headword-read-as:{hw}")
+            n += 1
+    return n
+
+
 def body_start(rows: list[tuple[int, str]]) -> int | None:
     """The PDF page of printed page 1: the page before the first one numbered 2 that the next pages
     continue (3, or 4 after a plate). Title, contents, contributors and abbreviations come before it;
@@ -184,6 +254,7 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
     if BODY_END.get(volume):
         rows = [r for r in rows if r[0] <= BODY_END[volume]]
     whole = dict(con.execute("SELECT page, text FROM pages WHERE volume=? AND mode='page' AND status='ok'", (volume,)))
+    merge, rename, kind = corrections()
     layer = layers(con, volume)   # the text layer, to drop columns the OCR invented (rebuild/check.py)
     arts: list[dict] = []
     cur: dict | None = None
@@ -209,6 +280,7 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
             printed = last_printed + (pdf_page - last_pdf)  # plates have no number; text pages count on
         if printed is not None:
             last_printed, last_pdf = printed, pdf_page
+        lines = letter_change(lines)
         for i, (col, ln) in enumerate(lines):
             m = _HEAD.match(ln)
             if _VOLUME_END.match(ln) or (m and _CONTINUED.match(m.group(2))):
@@ -218,6 +290,13 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
                 sm = _SUFFIX.match(m.group(2)) if "," not in hw else None
                 if sm:
                     hw = f"{hw}, {sm.group(1).upper()}"
+                if (volume, pdf_page, hw) in merge and cur is not None:   # a sub-heading: the article runs on
+                    cur["text"] += "\n" + ln
+                    continue
+                if (volume, pdf_page, hw) in rename:
+                    new = rename[(volume, pdf_page, hw)]
+                    ln = ln.replace(hw.split(",")[0], new.split(",")[0], 1)
+                    hw = new
                 cur = {"volume": volume, "pdf_page": pdf_page, "printed_page": printed, "column": col,
                        "headword": hw, "text": ln, "flags": []}
                 arts.append(cur)
@@ -231,10 +310,15 @@ def segment_volume(con: sqlite3.Connection, volume: int, mode: str) -> list[dict
             else:
                 cur["text"] += "\n" + ln
     keys = [key(a["headword"]) for a in arts]
+    if fix_oe(arts, lis_flags(keys)):
+        keys = [key(a["headword"]) for a in arts]
     for i in lis_flags(keys):
         arts[i]["flags"].append("out-of-order")
     for a in arts:
         a["type"], a["target"] = guess_type(a["headword"], a["text"])
+        k = kind.get((volume, a["pdf_page"], a["headword"]))
+        if k:
+            a["kind"], a["type"] = k, {"place": "geo", "topic": "tem"}[k]
     return arts
 
 

@@ -340,3 +340,63 @@ def test_names_with_umlauts_are_found(rebuilt):
     assert rebuilt.get_article("Kläger", 4)["headword"] == "KLÆGER"
     assert rebuilt.fold("KÖECHLIN") == rebuilt.fold("Koechlin") == rebuilt.fold("KŒCHLIN")
     assert rebuilt.search_persons("Hermann von Kistler")[0]["birth_year"] == 1853
+
+
+def _volume(pages: dict[int, str], volume: int):
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE pages (volume INTEGER, page INTEGER, mode TEXT, status TEXT, text TEXT)")
+    for p, t in pages.items():
+        con.execute("INSERT INTO pages VALUES (?, ?, 'columns', 'ok', ?)", (volume, p, t))
+    return con
+
+
+def test_a_new_letter_begins_below_both_columns(monkeypatch):
+    monkeypatch.setattr(segment, "STOPLIST", set())
+    con = _volume({332: "[COL 1]\n**VULLY.** Siehe WISTENLACH.\n**VULPI.** Bündner Familie, aus der\n"
+                        "**WAADT** (s. *GLS*). Kanton. Der Ausdruck *Pagus*\n"
+                        "[COL 2]\nmehrere Geistliche kamen. [L. J.]\n**VYU**, de. Genfer Familie. [H. G.]\nW\n"
+                        "*Waldensis*, nämlich Waldgau.",
+                   333: "[COL 1]\nDie Waadt kam an Bern."}, 7)
+    a = segment.segment_volume(con, 7, "columns")
+    assert [x["headword"] for x in a] == ["VULLY", "VULPI", "VYU, DE", "WAADT"]
+    assert a[1]["text"].endswith("aus der mehrere Geistliche kamen. [L. J.]")
+    assert a[2]["text"].endswith("[H. G.]") and a[3]["text"].endswith("*Pagus* *Waldensis*, nämlich Waldgau. Die Waadt kam an Bern.")
+
+
+def test_ordinary_pages_keep_their_order():
+    lines = [(1, "**VOGT.** A."), (1, "**VULLY.** B."), (2, "**WAADT.** C."), (2, "**WABERN.** D.")]
+    assert segment.letter_change(lines) == lines      # the letter changes with the column
+
+
+def test_checked_sub_headings_and_misread_headwords(monkeypatch, tmp_path):
+    monkeypatch.setattr(segment, "STOPLIST", set())
+    f = tmp_path / "c.tsv"
+    f.write_text("# comment\nmerge\t2\t154\tDER ALTE ZÜRICHKRIEG\nrename\t2\t154\tOORDIER\tCORDIER\n")
+    found = segment.corrections(f)
+    monkeypatch.setattr(segment, "corrections", lambda: found)
+    con = _volume({154: "[COL 1]\n**BERN.** Stadt.\n**DER ALTE ZÜRICHKRIEG.** Im Zwist.\n**OORDIER.** Pädagoge."}, 2)
+    a = segment.segment_volume(con, 2, "columns")
+    assert [x["headword"] for x in a] == ["BERN", "CORDIER"] and "Im Zwist" in a[0]["text"]
+    assert a[1]["text"].startswith("**CORDIER.**")
+
+
+def test_oe_read_as_ae_is_put_right_by_the_alphabet():
+    arts = [{"headword": h, "text": f"**{h}.** X", "flags": []} for h in ("HÖGGER", "HÆNGG", "HÖRBST", "HUBER")]
+    assert segment.fix_oe(arts, {1}) == 1 and arts[1]["headword"] == "HÖNGG" and arts[1]["text"] == "**HÖNGG.** X"
+
+
+def test_a_rebuild_keeps_the_numeric_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_mod, "struct_connect", lambda: structure.connect(tmp_path / "s.db"))
+    mk = lambda h: {"volume": 1, "pdf_page": 30, "printed_page": 20, "column": 1, "headword": h, "type": "tem",  # noqa: E731
+                    "flags": [], "target": None, "text": f"**{h}.** Text."}
+    build_mod.build([mk("A"), mk("B"), mk("C")], tmp_path / "1.db", "t", None)
+    build_mod.build([mk("A"), mk("BB"), mk("C")], tmp_path / "2.db", "t", None, tmp_path / "1.db")
+    assert sqlite3.connect(tmp_path / "2.db").execute("SELECT headword, id FROM articles ORDER BY id").fetchall() == [
+        ("A", 1), ("C", 3), ("BB", 4)]
+
+
+def test_the_corrections_file_is_well_formed():
+    merge, rename, kind = segment.corrections()
+    assert kind[(3, 259, "FREIBURG")] == "place" and kind[(8, 117, "MALEREI (DIE)")] == "topic"
+    assert (2, 154, "DER ALTE ZÜRICHKRIEG") in merge and rename[(7, 490, "GARTNER")] == "WEINGARTNER"
+    assert len(merge) > 100 and not merge & set(rename)
