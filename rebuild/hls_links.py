@@ -1,19 +1,22 @@
 """HBLS ↔ HLS: link HBLS articles (families, places, persons) and family members to HLS articles.
 
-Step 4 of the HBLS rebuild plan. Reads an HBLS database (today's schema: `articles`, `members`; read-only)
-and writes the table `article_links` into a separate output database, which the rebuild can take over:
+Step 4 of the HBLS rebuild plan. Reads a rebuilt HBLS database (rebuild/build.py: `articles`, `members`,
+`branches`; read-only) and writes the links into a separate output database:
 
     article_links(hbls_id, hls_id, level, why, kind, article_id, member_n)
     article_link_review(hbls_id, kind, article_id, member_n, why, candidates)   -- ambiguous, not guessed
 
-IDs follow the plan: an article is `hbls-{volume}-{page}-{HEADWORD}`, a member `…#{member_n}` (see member_keys
-for numbers that repeat in one article or are missing).
-`article_id` is the row id in the input DB, kept for convenience (it is not stable across rebuilds).
+`hbls_id` is the `stable_id` of the HBLS database, read from its columns and never composed here: an article
+`hbls-4-510-KISTLER` (a namesake on the same page `…-2`), a member `…#3` (a repeated number `#3~2`, no number
+`#u1`). `article_id` is the row id in the input DB, kept for convenience (it is not stable across rebuilds).
+A person article is linked as `bio` with the id of the article; the member row it carries for the same person
+(`#u1`) gets no second link.
 
 HLS candidates come from the HLS MCP server, throttled and cached (sqlite, one row per call):
   - families and places: the title catalogue (`list_articles_by_category` fam/geo, fetched once),
     cantons and time span of a candidate from `get_article` (place_class "Schweiz -> BE", time_span);
-  - persons: `search_persons` by family name (one call per surname), matched on given name and life dates.
+  - persons: the whole person list (`list_persons`, about 50 calls), grouped by family name here. One search per
+    surname, as before, was cut at 200 rows and lost persons called Meyer or Müller.
 
 Levels (one HLS article per HBLS item). Not linked but listed in article_link_review: several candidates that
 fit equally well (mehrdeutig), and an exact name whose canton differs (prüfen).
@@ -46,6 +49,8 @@ import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
+from .members import years as life_years
+
 DEFAULT_URL = "https://tei.dh.unibe.ch/mcp/hls/mcp"
 LEVELS = ("sicher", "wahrscheinlich", "möglich")
 
@@ -54,7 +59,11 @@ LEVELS = ("sicher", "wahrscheinlich", "möglich")
 # OCR of the HBLS headwords writes Ä/Ö as Æ/Œ (STÆGER, MŒRDERBURG)
 _OCR_LIGATURES = str.maketrans({"Æ": "Ä", "æ": "ä", "Œ": "Ö", "œ": "ö"})
 _UMLAUT = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
-_PARTICLE = re.compile(r"^(von|vom|de|di|da|du|des|della|von der|von|zum|zur|zu)\s+", re.IGNORECASE)
+_PARTICLE = re.compile(r"^(von der|von|vom|de|di|da|du|des|della|zum|zur|zu)\s+", re.IGNORECASE)
+# words that are no name of their own: «ERLACH, von», «THANNA, de la», «HOF (Im)»
+PARTICLES = {"von", "vom", "der", "dem", "den", "de", "la", "le", "les", "di", "da", "du", "des", "del", "della",
+             "d", "zum", "zur", "zu", "im", "in", "am", "ab", "auf", "ob", "an", "und", "van", "ze", "die", "das", "il",
+             "l", "freie", "herren", "grafen", "edle", "ritter", "freiherren"}
 
 
 def norm(s: str | None) -> str:
@@ -65,29 +74,123 @@ def norm(s: str | None) -> str:
     return re.sub(r"[^a-z]", "", s)
 
 
+def words(s: str) -> list[str]:
+    return [w for w in re.split(r"[\s'’]+", s.strip()) if w]
+
+
+def is_particle(s: str) -> bool:
+    return all(w.lower().strip(".") in PARTICLES for w in words(s))
+
+
+def strip_particles(s: str) -> str:
+    """«RAYMOND de» → RAYMOND, «de TATTIS» → TATTIS."""
+    ws = words(s)
+    while ws and ws[0].lower() in PARTICLES:
+        ws.pop(0)
+    while ws and ws[-1].lower() in PARTICLES:
+        ws.pop()
+    return " ".join(ws)
+
+
+_PREFIX = re.compile(r"(ALT|NEU|OBER|UNTER|NIEDER|MITTEL|HINTER|VORDER|GROSS|KLEIN)-?", re.IGNORECASE)
+_LEAD = {"im", "am", "zum", "zur", "in der", "auf der", "an der", "ab", "la", "le", "les"}
+
+
+def headword_parts(headword: str) -> tuple[list[str], str | None]:
+    """(names, given name) of a headword of the rebuild. The first name is the one to look for, the others are
+    spellings to try after it:
+      «ERLACH, von» → [ERLACH]; «GOESGEN (FREIE VON)» → [GOESGEN]; «TATTI, TATTO, de TATTIS» → three spellings;
+      «GÖSGEN (NIEDER-)» → [NIEDERGÖSGEN] only, GÖSGEN is another place; «HOF (Im)» → [Im HOF, HOF];
+      «KISSLING, RICHARD» → [KISSLING], RICHARD."""
+    s = (headword or "").replace("’", "'").strip().lstrip("*").strip()
+    parens = [p.strip() for p in re.findall(r"\(([^)]*)\)?", s)]
+    s = re.sub(r"\([^)]*\)?", "", s).strip()
+    pieces = [x.strip() for x in re.split(r"\s*,\s*|\s+(?:oder|od\.)\s+", s)]
+    names, given = [pieces[0]], None
+    for piece in pieces[1:] + parens:
+        if not piece or piece.lower() in _LEAD:
+            if piece:
+                names.insert(0, f"{piece} {pieces[0]}")
+            continue
+        if _PREFIX.fullmatch(piece):
+            names = [piece.rstrip("-") + pieces[0]]
+            continue
+        name = strip_particles(piece)
+        a, b = norm(pieces[0]), norm(name)
+        if not b or re.search(r"\d", name):
+            continue
+        if a != b and (a[:3] == b[:3] or difflib.SequenceMatcher(None, a, b).ratio() >= 0.7):
+            names.append(name)  # another spelling
+        elif piece not in parens and given is None:
+            given = name
+    return names, given
+
+
+_GIVEN_IN_TEXT = re.compile(r"^[,.]\s*(?:—\s*)?(?:1\.\s*)?((?:[A-ZÄÖÜÆŒÉÈÎ][\w'’-]+\.?\s?){1,4})(?:(?:de|von|di|du)\s?)?,")
+
+
+def person_parts(headword: str, text: str | None) -> tuple[list[str], str | None]:
+    """headword_parts, corrected by the text: «MEZ» with the text «MEZ, ADAM, Orientalist» is a person, the OCR
+    set only the family name in bold; «EPP, ÆPP, ÆPT. Urner Geschlecht» has spellings, not a forename."""
+    names, given = headword_parts(headword)
+    rest = after_name(headword, text or "")
+    if given and not rest.lstrip().startswith(",") and _FAM.search(squeeze(rest, 120)):
+        return names + ([given] if norm(given) != norm(names[0]) else []), None
+    if not given and len(names) == 1 and not re.search(r"[(,]", headword):
+        m = _GIVEN_IN_TEXT.match(rest)
+        if m and not _FAM.search(squeeze(m.group(1))):
+            given = m.group(1).strip()
+    return names, given
+
+
+def after_name(headword: str, text: str) -> str:
+    """The text of an article after its whole headword («NAME, VORNAME»), where the life dates stand."""
+    t = re.sub(r"^\s*\*\s+", "", text or "")
+    hw = headword.strip().lstrip("* ")
+    return t[len(hw):] if t[:len(hw)].upper() == hw.upper() else t
+
+
+def body_of(headword: str, text: str | None) -> str:
+    """The article text without its name: the rebuild stores «KISTLER. Familien der Kte. …», the patterns here
+    read what follows. A qualifier stays: «(HERREN VON). …», «von. …»."""
+    t = re.sub(r"^\s*\*\s+", "", text or "")
+    name = re.split(r"\s*[,(]", headword.strip().lstrip("* "))[0]
+    if name and t[:len(name)].upper() == name.upper():
+        t = t[len(name):]
+    return re.sub(r"^[\s,.]+", "", t)
+
+
 def squeeze(text: str | None, n: int | None = None) -> str:
-    """Lower-case text without any whitespace: makes the letter-spaced type («K an ton B ern») searchable."""
-    t = text or ""
+    """Lower-case text without any whitespace and line-end hyphens: makes letter-spaced type («K an ton B ern»)
+    and broken words («Burger- geschlecht») searchable."""
+    t = re.sub(r"\xad\s*|(?<=[a-zäöü])-\s+(?=[a-zäöü])(?!und\b|u\.|oder\b)", "", text or "")
     if n is not None:
         t = t[:n]
     return re.sub(r"\s+", "", t).lower()
 
 
-# HLS place titles carry a qualifier ("Eschenbach Kloster", "Lenzburg Herrschaft, Amt")
-QUALIFIER = re.compile(r"\s+(Gemeinde|Herrschaft|Amtsbezirk|Bezirk|Amt|Landvogtei|Vogtei|Kloster|Stift|Burg|"
-                       r"Schloss|Pfarrei|Kanton|Grafschaft|Freiherrschaft|Gericht|Dorf|Weiler|Region|Tal|"
-                       r"Kommende|Priorat|Propstei|Abtei|Bistum|Landschaft|Talschaft|Distrikt)\b.*$")
+# HLS titles carry a qualifier ("Eschenbach Kloster", "Lenzburg Herrschaft, Amt", "Belfort GR, Burg")
+_QUAL_WORDS = ("Gemeinde|Herrschaft|Amtsbezirk|Bezirk|Amt|Landvogtei|Vogtei|Kloster|Stift|Burg|Schloss|Pfarrei|Kanton|"
+               "Grafschaft|Freiherrschaft|Gericht|Dorf|Weiler|Region|Tal|Kommende|Priorat|Propstei|Abtei|Bistum|"
+               "Landschaft|Talschaft|Distrikt|Kastlanei|Zenden|Pieve|Gouvernement|Mandement|Diözese|Fürstbistum")
+QUALIFIER = re.compile(rf"\s+({_QUAL_WORDS})\b.*$")
+_TITLE_CANTON = re.compile(r"\s+(?:[A-Z]{1,2}|Familie)$")
 
 
 def hls_title_key(title: str) -> tuple[str, str]:
     """(name key, qualifier) of an HLS catalogue title: "Erlach, von" → ("erlach", ""),
-    "Eschenbach Kloster" → ("eschenbach", "Kloster"), "Meyer (LU)" → ("meyer", "")."""
+    "Eschenbach Kloster" → ("eschenbach", "Kloster"), "Meyer (LU)" and "Meyer ZH, Rosen" → ("meyer", ""),
+    "Belfort GR, Burg" → ("belfort", "Burg")."""
     t = re.sub(r"\s*\(.*?\)", "", title or "")
+    quals = title_qualifiers(title)
     t = re.sub(r",.*$", "", t)
-    m = QUALIFIER.search(t)
-    qual = m.group(1) if m else ""
-    t = QUALIFIER.sub("", t)
-    return norm(_PARTICLE.sub("", t.strip())), qual
+    t = _TITLE_CANTON.sub("", QUALIFIER.sub("", t))
+    return norm(_PARTICLE.sub("", t.strip())), quals[0] if quals else ""
+
+
+def title_qualifiers(title: str) -> list[str]:
+    """All qualifiers of an HLS title: "Kyburg Grafschaft, Burg" is the article for both."""
+    return re.findall(rf"(?:(?<=\s)|(?<=,))({_QUAL_WORDS})(?=,|\s|$)", re.sub(r"\s*\(.*?\)", "", title or ""))
 
 
 # ── Cantons ──────────────────────────────────────────────────────────────────
@@ -154,7 +257,7 @@ TOWNS = {
            "colombier", "landeron"],
     "GE": ["carouge"],
 }
-_KT = r"(?:kt[es]?\.|kanton(?:e|s)?|kantonen|cant\.|canton)(?:und(?:amt|bez\.)?)?(?:de)?"
+_KT = r"(?:kt[es]?\.|kanton(?:e|s)?|kantonen|cant\.|canton)(?:(?:,|und|u\.|amt(?:s?bez\.)?|bez\.|gem\.|stadt)*)(?:de)?"
 _NOUN = r"(?:geschlecht|famili|patrizi|burger|ratsgeschlecht|landleute|adel|freiherren|ministerialen|bürger)"
 
 
@@ -175,25 +278,31 @@ def cantons_in(text: str | None, n: int = 400) -> set[str]:
                 or re.search(r"(?:stadt|landschaft|republik)" + pl, s)
                 or re.search(r"\((?:" + places + r")[),]", s)
                 or re.search(r"(?:familie|famille|geschlecht|bürger|burger)[a-zäöü]{0,10}"
-                             r"(?:in|von|zu|aus|der|des|im|de|du)(?:stadt|landschaft)?" + pl, s)
+                             r"(?:in|von|zu|aus|der|des|im|de|du)(?:stadt|landschaft|amtes|amtsbez\.)?" + pl, s)
                 or re.search(r"(?:in|zu)(?:" + places + r")(?:eingebürgert|verbürgert|ansässig|verbreitet|"
                              r"niedergelassen)", s)
                 or re.search(r"(?:" + places + r")er(?:e|es|s)?" + _NOUN, s)
                 or re.search(r"^(?:\(.*?\)\.?)?(?:von|aus)(?:" + places + r")[.,;(]", s)
-                or any(re.search(re.escape(adj) + r"(?:e|er|es)?" + _NOUN, s) for adj in adjs)):
+                or any(re.search(re.escape(adj) + r"(?:e|er|es)?(?:" + _NOUN + r"|[a-zäöü]{0,18}(?:geschlecht|famili))", s) for adj in adjs)):
             found.add(code)
+    # the undivided names stand for both halves
+    if re.search(_KT + r"unterwalden(?!ob|nid)", s):
+        found |= {"OW", "NW"}
+    if re.search(_KT + r"appenzell(?!er|a\.|i\.|-|aus|inn)", s):
+        found |= {"AR", "AI"}
     if {"BS", "BL"} <= found and not re.search(r"baselstadt|basel-stadt|stadtbasel", s):
         found.discard("BS")  # «Basel-Landschaft» also hits plain «basel»
     return found
 
 
 def hls_cantons(article: dict) -> set[str]:
-    """Cantons of an HLS article from its place classification ("Schweiz -> BE")."""
+    """Cantons of an HLS article from its place classification ("Schweiz -> BE"). The HBLS knows no canton Jura:
+    what the HLS puts in JU it puts in Bern."""
     out = set()
     for pc in article.get("place_class") or []:
         m = re.match(r"Schweiz -> ([A-Z]{2})\b", pc)
         if m:
-            out.add(m.group(1))
+            out.add("BE" if m.group(1) == "JU" else m.group(1))
     return out
 
 
@@ -229,10 +338,9 @@ _BIO = re.compile(r"\*[^*]{0,25}?\d{4}|\b\d{4}\s*-\s*\d{4}\b")
 
 
 def article_kind(headword: str | None, text: str | None) -> str:
-    """fam / geo / bio / other / skip from the head of the article. Heuristic on purpose: today's DB has no
-    reliable types; the rebuild will bring them (step 3) and can pass them in instead."""
+    """fam / geo / bio / other / skip from the head of the article (text without the headword, see body_of)."""
     hw = (headword or "").strip().upper()
-    if not hw or hw in STOP_HEADWORDS or not re.search(r"[AEIOUYÄÖÜÆŒ]", hw) or not text:
+    if not hw or hw in STOP_HEADWORDS or not re.search(r"[aeiouy]", norm(hw)) or not text:
         return "skip"
     s = squeeze(text, 600)
     if re.match(r"^siehe", s):
@@ -250,6 +358,36 @@ def article_kind(headword: str | None, text: str | None) -> str:
     if _FAM.search(s):
         return "fam"
     return "other"
+
+
+# a cross reference with a word before it: «Familien verschiedener Kantone. Siehe ROTH.», not «(… Siehe GLS)»
+_SEE = re.compile(r"(?:^|[.)] )\W*Siehe (?!auch\b|GLS\b)[A-ZÄÖÜÆŒÉÈ]{2}")
+# an article that names persons only, as the supplement of vol. VIII does: «* DEGEN. — MAX, * 1884 in …»
+_PERSONS_ONLY = re.compile(r"^(?:\([^)]*\)[.,]?\s*)?(?:von\.\s*)?—\s*(?:\d+\.\s*)?[A-ZÄÖÜÆŒÉÈ]{2}")
+
+
+def kind_of(headword: str, text: str, typ: str | None) -> str:
+    """What to look for in the HLS. The type of the rebuild is right for about four in five articles, so the head
+    of the article is read as well: a «(Kt. …, S. GLS)» is a place whatever the type says, «NAME, VORNAME» a
+    person, and an article typed `tem` or `geo` that opens as a family is one."""
+    names, given = person_parts(headword, text)
+    body = body_of(headword, text)
+    read = article_kind(names[-1] if names else "", body)
+    if typ == "verweis" or read == "skip" or (len(body) < 200 and _SEE.search(body)):
+        return "skip"
+    s = squeeze(body, 600)
+    head = re.sub(r"^\((?!kte?\.|kanton)[^)]*\)\.?", "", s)  # «SAN JORIO (JŒRISBERG) (Kt. Tessin …»
+    if _GEO_HEAD.match(head) or _GEO_PAREN.match(s) or re.search(r"gls\b", s[:140]):
+        return "geo"
+    if typ == "fam" and not headword_parts(headword)[1]:
+        return "fam"  # «ZAHN. CHRISTIAN, …»: its persons are members
+    if given:
+        return "bio"
+    if typ == "fam":
+        return "fam"
+    if typ == "geo":
+        return "fam" if read == "fam" and not _GEO_START.match(s) else "geo"
+    return read if typ in ("tem", "bio", None) else "other"
 
 
 # ── HLS client (plain JSON-RPC over streamable HTTP; the server is stateless) ──
@@ -363,6 +501,8 @@ class Catalogue:
             if not qual:  # «Feldbach» is the convent: the lexical class says what the title does not
                 qual = lexical_qualifier(r.get("lexical_class"))
             r["_key"], r["_qual"] = key, qual
+            # one article can stand for several things («Kyburg Grafschaft, Burg»)
+            r["_groups"] = {QUAL_GROUP.get(q, q) for q in title_qualifiers(r.get("title", "")) or [qual]}
             if key:
                 self.by_key[key].append(r)
         self._keys = list(self.by_key)
@@ -378,35 +518,37 @@ class Catalogue:
         return [r for k in hits if k != key for r in self.by_key[k]]
 
 
+class Persons:
+    """All HLS persons, by family name."""
+
+    def __init__(self, hls: HLS, page: int = 500):
+        self.by_key: dict[str, dict[str, dict]] = defaultdict(dict)
+        self.ids: set[str] = set()
+        off = 0
+        while True:
+            rows = hls.call("list_persons", limit=page, offset=off) or []
+            for r in rows:
+                self.ids.add(r["article_id"])
+                for k in self.keys(r.get("family_name") or ""):
+                    self.by_key[k][r["article_id"]] = r
+            if len(rows) < page:
+                break
+            off += page
+
+    @staticmethod
+    def keys(name: str) -> set[str]:
+        """«de La Harpe» is found as LA HARPE, LAHARPE and HARPE, de la."""
+        return {k for k in (norm(_PARTICLE.sub("", name)), norm(strip_particles(name))) if k}
+
+    def named(self, names: list[str]) -> list[dict]:
+        found = {}
+        for n in names:
+            for k in self.keys(n):
+                found.update(self.by_key.get(k, {}))
+        return list(found.values())
+
+
 # ── Matching ─────────────────────────────────────────────────────────────────
-
-def hbls_id(volume, page, headword, member_n=None) -> str:
-    hw = re.sub(r"\s+", "_", (headword or "").strip().upper())
-    base = f"hbls-{volume}-{page}-{hw}"
-    return f"{base}#{member_n}" if member_n is not None else base
-
-
-def member_keys(members: list[tuple]) -> list[tuple]:
-    """Append a member key to each (given, birth, death, member_n), in DB order. The numbers restart in every
-    branch of a family article (A. Bern 1., 2. … B. Schwyz 1., 2.) and are sometimes missing: «3» if unique,
-    «3.2» for the second member numbered 3, «x1», «x2» … for members without a number."""
-    seen: dict = defaultdict(int)
-    total: dict = defaultdict(int)
-    for m in members:
-        total[m[3]] += 1
-    out = []
-    for m in members:
-        n = m[3]
-        seen[n] += 1
-        if n is None:
-            key = f"x{seen[n]}"
-        elif total[n] > 1:
-            key = f"{n}.{seen[n]}"
-        else:
-            key = str(n)
-        out.append((*m, key))
-    return out
-
 
 def _down(level: str) -> str | None:
     i = LEVELS.index(level)
@@ -423,7 +565,12 @@ QUAL_GROUP = {"": "", "Gemeinde": "", "Dorf": "", "Weiler": "",
               "Priorat": "kloster", "Kommende": "kloster",
               "Herrschaft": "herrschaft", "Landvogtei": "herrschaft", "Vogtei": "herrschaft", "Amt": "herrschaft",
               "Amtsbezirk": "herrschaft", "Bezirk": "herrschaft", "Grafschaft": "herrschaft",
-              "Freiherrschaft": "herrschaft", "Gericht": "herrschaft", "Distrikt": "herrschaft"}
+              "Freiherrschaft": "herrschaft", "Gericht": "herrschaft", "Distrikt": "herrschaft",
+              "Kastlanei": "herrschaft", "Zenden": "herrschaft", "Pieve": "herrschaft", "Gouvernement": "herrschaft",
+              "Mandement": "herrschaft", "Bistum": "bistum", "Diözese": "bistum", "Fürstbistum": "bistum"}
+_FORMER = re.compile(r"^(?:ehemalige?[rsn]?|ehem\.|alte[rs]?|frühere?[rsn]?|einstige?[rsn]?|abgegangene?[rsn]?|†|"
+                     r"zerfallene?[rs]?|verschwundene?[rs]?|kleine?[rs]?)+")
+_FORMER_WORDS = re.compile(r"^(?:(?:ehemal\w*|ehem\.|alte[rs]?|frühere?\w*|einstige?\w*|†)\s+)+", re.IGNORECASE)
 
 
 def place_kind(text: str) -> str:
@@ -433,7 +580,14 @@ def place_kind(text: str) -> str:
     if m:
         s = m.group(0).strip("()")
     else:
-        s = re.sub(r"^\(.*?\)\.?", "", s)  # drop «(Kt. Bern, Amtsbez. Erlach. S. GLS).»
+        s = re.sub(r"^(?:\(.*?\)[.,]?)+", "", s)  # drop «(Kt. Bern, Amtsbez. Erlach. S. GLS).»
+        s = _FORMER.sub("", s)
+        # «Ehemalige Cisterzienser-Abtei»; one word, not «Dorf in der Kirchgem. Klosters» or «Gemeindeabteilung»
+        first = _FORMER_WORDS.sub("", re.sub(r"^(?:\([^)]*\)[.,]?\s*)+", "", text or "")).split(None, 1)
+        if first and re.search(r"(?:kloster|abtei)(?!s\b|lung)", first[0].lower()):
+            return "Kloster"
+        if s.startswith("burger"):
+            return ""
     for word, qual in (("kloster", "Kloster"), ("abtei", "Kloster"), ("kommende", "Kommende"), ("stift", "Stift"),
                        ("burgruine", "Burg"), ("burg", "Burg"), ("schloss", "Schloss"),
                        ("herrschaft", "Herrschaft"), ("landvogtei", "Landvogtei"), ("vogtei", "Vogtei"),
@@ -444,21 +598,27 @@ def place_kind(text: str) -> str:
     return ""
 
 
-def match_named(kind: str, headword: str, text: str, cat: Catalogue, hls: HLS) -> dict:
-    """Family or place article → {"level", "hls_id", "why"} or {"level": "mehrdeutig"/None, …}."""
-    key = norm(_PARTICLE.sub("", headword.strip()))
-    if kind == "fam":
-        key = norm(re.sub(r"^(VON|DE|DI|VOM)\s+", "", headword.strip(), flags=re.I))
-    hb_cant = cantons_in(text)
-    cands = cat.exact(key)
+def match_named(kind: str, headword: str, text: str, cat: Catalogue, hls: HLS, branch_cantons=()) -> dict:
+    """Family or place article → {"level", "hls_id", "why"} or {"level": "mehrdeutig"/None, …}. The cantons are
+    those of the article head and, for a family, of its branches («C. Kanton Schwyz»)."""
+    keys = [norm(_PARTICLE.sub("", n)) for n in person_parts(headword, text)[0]]
+    key = keys[0]
+    text = body_of(headword, text)
+    m = re.search(r"\((?:im )?(?:Kte?s?\.|Kanton)[^)]*\)", text[:200]) if kind == "geo" else None
+    hb_cant = cantons_in(m.group(0)) if m else set()  # «(Kt. Appenzell A. Rh., …)», not the «Kt. Zürich» further on
+    hb_cant = hb_cant or cantons_in(text)
+    for c in branch_cantons if kind == "fam" else ():
+        hb_cant |= cantons_in(f"Kt. {re.sub('^Kanton ', '', c)}")
+    cands = []
+    want = QUAL_GROUP.get(place_kind(text), "") if kind == "geo" else None
+    for k in keys:
+        cands = [c for c in cat.exact(k) if want is None or want in c["_groups"]]
+        if cands:
+            key = k
+            break
     near = False
-    if kind == "geo" and cands:
-        want = place_kind(text)
-        group = QUAL_GROUP.get(want, want)
-        same = [c for c in cands if QUAL_GROUP.get(c["_qual"], c["_qual"]) == group]
-        cands = same
     if not cands:
-        cands = [c for c in cat.near(key) if kind != "geo" or not c["_qual"]]
+        cands = [c for c in cat.near(key) if want is None or want in c["_groups"]]
         near = True
     if not cands:
         return {"level": None, "why": "kein HLS-Titel"}
@@ -492,8 +652,10 @@ def match_named(kind: str, headword: str, text: str, cat: Catalogue, hls: HLS) -
                     "why": f"Name gleich ({c['title']}), Kanton verschieden: HBLS {'/'.join(sorted(hb_cant))}, "
                            f"HLS {'/'.join(sorted(cc))}"}
         else:
-            level = "wahrscheinlich"
-            why = f"Name gleich ({c['title']}), einziger HLS-Titel, Kanton nicht prüfbar"
+            only = kind == "fam" and _PERSONS_ONLY.match(text)
+            level = "möglich" if only else "wahrscheinlich"
+            why = (f"Name gleich ({c['title']}), einziger HLS-Titel, Kanton nicht prüfbar"
+                   + ("; HBLS nennt nur Personen" if only else ""))
     else:
         return {"level": "mehrdeutig" if len(info) > 1 else None,
                 "candidates": [x[0]["id"] for x in info],
@@ -514,7 +676,8 @@ def _year(d) -> int | None:
 
 def given_key(given: str | None) -> list[str]:
     """Given names as compare keys; drops OCR junk letters after a name («Hans Jakobf» stays two names)."""
-    return [norm(g) for g in re.split(r"[\s\-,]+", given or "") if len(norm(g)) >= 2]
+    return [norm(g) for g in re.split(r"[\s\-,]+", given or "")
+            if len(norm(g)) >= 2 and not re.fullmatch(r"[IVX]+\.?", g)]
 
 
 def match_person(given: str | None, birth: int | None, death: int | None, cands: list[dict]) -> dict:
@@ -569,42 +732,23 @@ def match_person(given: str | None, birth: int | None, death: int | None, cands:
     return {"level": level, "hls_id": c.get("article_id") or re.sub(r"^per-", "", c.get("id", "")), "why": why}
 
 
-def persons_named(hls: HLS, surname: str) -> list[dict]:
-    """HLS persons whose family name is the HBLS headword (search_persons also matches given names)."""
-    key = norm(_PARTICLE.sub("", surname))
-    rows = hls.call("search_persons", query=surname.title(), limit=200) or []
-    return [r for r in rows if norm(_PARTICLE.sub("", r.get("family_name") or "")) == key]
-
-
-def bio_head(text: str) -> tuple[str | None, int | None, int | None]:
-    """Given name, birth and death year at the head of an HBLS person article
-    («Ch a r l e s , * 1736, t in Orbe … 1809», «Jo h a n n e s , Dr., 1510-1513 …»). The name is what stands
-    before the first comma, spaces removed (letter-spaced type), after a variant in parentheses and a
-    member number («— 1.»)."""
-    t = (text or "")[:250]
-    head = re.sub(r"^\W*(?:\(.*?\)\W*)?(?:\d+\.\s*)?", "", t)
-    name = head.split(",")[0].strip()
-    if re.search(r"\b(?:von|vom|aus|in|zu|der|de|bei|und)\b", name):
-        return None, None, None  # «Bürger von Delsberg, Claude» — not a name at the head
-    name = re.sub(r"\s+", "", name) if name.replace(" ", "").isupper() else re.sub(r"\s+(?=[a-zäöüéèç])", "", name)
-    name = re.sub(r"\s*[IVX]+\.$", "", name).strip()
-    ok = re.fullmatch(r"[A-Za-zÄÖÜäöüÉÈéèçÇ'’ -]{2,40}", name) and all(w[:1].isupper() for w in name.split())
-    given = name.title() if ok else None
-    b = re.search(r"\*[^*†]{0,25}?(\d{4})", t)
-    d = re.search(r"(?:†|,\s*[tf]\s)[^†*]{0,25}?(\d{4})", t)  # OCR reads † as t or f
-    span = re.search(r"\b(1[0-9]\d\d)\s*-\s*(1[0-9]\d\d)\b", t)
-    birth = int(b.group(1)) if b else (int(span.group(1)) if span and not d else None)
-    death = int(d.group(1)) if d else (int(span.group(2)) if span and not b else None)
-    if birth and death and death < birth:
-        death = None
-    return given, birth, death
+def better_only(results: list[tuple]) -> list[tuple]:
+    """One HLS person is one member of the family: where two members of an article point to the same HLS article,
+    the better level wins («Hans» * 1560 † 1622 over «Hans» † 1620). Equal ones stay."""
+    best: dict[str, int] = {}
+    for _, r in results:
+        if r["level"] in LEVELS:
+            i = LEVELS.index(r["level"])
+            best[r["hls_id"]] = min(i, best.get(r["hls_id"], i))
+    return [(m, {"level": None, "why": "ein anderes Mitglied passt besser"}
+             if r["level"] in LEVELS and LEVELS.index(r["level"]) > best[r["hls_id"]] else r) for m, r in results]
 
 
 # ── Run ──────────────────────────────────────────────────────────────────────
 
 OUT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS article_links (
-    hbls_id    TEXT NOT NULL,      -- hbls-{volume}-{page}-{HEADWORD}[#{member_n}]
+    hbls_id    TEXT NOT NULL,      -- articles.stable_id or members.stable_id
     hls_id     TEXT NOT NULL,      -- HLS article number, e.g. 023797
     level      TEXT NOT NULL CHECK (level IN ('sicher','wahrscheinlich','möglich')),
     why        TEXT,
@@ -635,49 +779,53 @@ def run(db: str, out: str, hls: HLS, kinds=("fam", "geo", "bio", "member"), limi
     cats = {}
     stats: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
-    reviewed: set = set()
-
     def store(kind, hid, aid, mn, res):
         lvl = res.get("level")
         stats[kind][lvl or "kein"] += 1
         if lvl in LEVELS:
-            dst.execute("INSERT OR REPLACE INTO article_links VALUES (?,?,?,?,?,?,?)",
+            dst.execute("INSERT INTO article_links VALUES (?,?,?,?,?,?,?)",
                         (hid, res["hls_id"], lvl, res["why"], kind, aid, mn))
-        elif lvl in ("mehrdeutig", "prüfen") and (hid, res["why"]) not in reviewed:  # the DB repeats rows
-            reviewed.add((hid, res["why"]))
+        elif lvl in ("mehrdeutig", "prüfen"):
             dst.execute("INSERT INTO article_link_review VALUES (?,?,?,?,?,?)",
                         (hid, kind, aid, mn, res["why"], json.dumps(res.get("candidates", []))))
 
-    rows = src.execute("SELECT id, headword, volume, page, article_text FROM articles ORDER BY id").fetchall()
+    rows = src.execute("SELECT id, stable_id, headword, article_text, type FROM articles ORDER BY id").fetchall()
     if limit:
         rows = rows[:limit]
-    members = defaultdict(list)
-    if "member" in kinds:
-        rows_m = src.execute("SELECT article_id, given, birth_year, death_year, member_n FROM members "
-                             "ORDER BY article_id, id").fetchall()
-        for r in rows_m:
-            members[r[0]].append(r[1:])
-        members = {a: member_keys(ms) for a, ms in members.items()}
-    n = 0
-    for aid, hw, vol, page, text in rows:
-        kind = article_kind(hw, text)
-        hid = hbls_id(vol, page, hw)
+    members, branches = defaultdict(list), defaultdict(list)
+    for r in src.execute("SELECT article_id, stable_id, given, birth_year, death_year, member_n FROM members "
+                         "ORDER BY article_id, id"):
+        members[r[0]].append(r[1:])
+    for aid, canton in src.execute("SELECT article_id, canton FROM branches WHERE canton IS NOT NULL"):
+        branches[aid].append(canton)
+    persons = Persons(hls) if {"bio", "member"} & set(kinds) else None
+    for n, (aid, hid, hw, text, typ) in enumerate(rows, 1):
+        kind = kind_of(hw, text, typ)
+        names, given = person_parts(hw, text)
         stats["_types"][kind] += 1
+        mem = members.get(aid, [])
         if kind in ("fam", "geo") and kind in kinds:
             if kind not in cats:
                 cats[kind] = Catalogue(hls, kind)
-            store(kind, hid, aid, None, match_named(kind, hw, text, cats[kind], hls))
-        elif kind == "bio" and "bio" in kinds:
-            given, b, d = bio_head(text)
-            store("bio", hid, aid, None, match_person(given, b, d, persons_named(hls, hw)))
-        if members.get(aid) and "member" in kinds:
-            cands = persons_named(hls, hw)
-            for given, b, d, mn, mkey in members[aid]:
-                store("member", hbls_id(vol, page, hw, mkey), aid, mn, match_person(given, b, d, cands))
-        n += 1
-        if n % 500 == 0:
+            store(kind, hid, aid, None, match_named(kind, hw, text, cats[kind], hls, branches.get(aid, ())))
+        elif kind == "bio" and given:
+            own = [m for m in mem if given_key(m[1]) == given_key(given)][:1]
+            mem = [m for m in mem if m not in own]  # the person of the article: one link, not two
+            if "bio" in kinds:
+                b, d = own[0][2:4] if own else life_years(after_name(hw, text))
+                store("bio", hid, aid, None, match_person(given, b, d, persons.named(names)))
+        if mem and kind != "geo" and "member" in kinds:
+            cands = persons.named(names)
+            res = [(m, match_person(m[1], m[2], m[3], cands)) for m in mem]
+            for m, r in better_only(res):
+                store("member", m[0], aid, m[4], r)
+        if n % 2000 == 0:
             dst.commit()
             log(f"{n}/{len(rows)} Artikel, {hls.calls} HLS-Aufrufe")
+    # REBER is near to the HLS Räber, but the HBLS has its own article RÆBER
+    stats["_dropped"]["ähnlicher Name, HLS-Artikel gehört einem gleichnamigen"] = dst.execute(
+        "DELETE FROM article_links WHERE why LIKE 'Name ähnlich%' AND EXISTS (SELECT 1 FROM article_links o WHERE "
+        "o.hls_id = article_links.hls_id AND o.kind = article_links.kind AND o.why LIKE 'Name gleich%')").rowcount
     meta = {"input": str(db), "hls_url": hls.url, "built": time.strftime("%Y-%m-%d %H:%M"),
             "stats": json.dumps({k: dict(v) for k, v in stats.items()}, ensure_ascii=False)}
     dst.executemany("INSERT OR REPLACE INTO link_meta VALUES (?,?)", meta.items())
