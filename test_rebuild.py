@@ -340,3 +340,135 @@ def test_names_with_umlauts_are_found(rebuilt):
     assert rebuilt.get_article("Kläger", 4)["headword"] == "KLÆGER"
     assert rebuilt.fold("KÖECHLIN") == rebuilt.fold("Koechlin") == rebuilt.fold("KŒCHLIN")
     assert rebuilt.search_persons("Hermann von Kistler")[0]["birth_year"] == 1853
+
+
+def _volume(pages: dict[int, str], volume: int):
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE pages (volume INTEGER, page INTEGER, mode TEXT, status TEXT, text TEXT)")
+    for p, t in pages.items():
+        con.execute("INSERT INTO pages VALUES (?, ?, 'columns', 'ok', ?)", (volume, p, t))
+    return con
+
+
+def test_a_new_letter_begins_below_both_columns(monkeypatch):
+    monkeypatch.setattr(segment, "STOPLIST", set())
+    con = _volume({332: "[COL 1]\n**VULLY.** Siehe WISTENLACH.\n**VULPI.** Bündner Familie, aus der\n"
+                        "**WAADT** (s. *GLS*). Kanton. Der Ausdruck *Pagus*\n"
+                        "[COL 2]\nmehrere Geistliche kamen. [L. J.]\n**VYU**, de. Genfer Familie. [H. G.]\nW\n"
+                        "*Waldensis*, nämlich Waldgau.",
+                   333: "[COL 1]\nDie Waadt kam an Bern."}, 7)
+    a = segment.segment_volume(con, 7, "columns")
+    assert [x["headword"] for x in a] == ["VULLY", "VULPI", "VYU, DE", "WAADT"]
+    assert a[1]["text"].endswith("aus der mehrere Geistliche kamen. [L. J.]")
+    assert a[2]["text"].endswith("[H. G.]") and a[3]["text"].endswith("*Pagus* *Waldensis*, nämlich Waldgau. Die Waadt kam an Bern.")
+
+
+def test_ordinary_pages_keep_their_order():
+    lines = [(1, "**VOGT.** A."), (1, "**VULLY.** B."), (2, "**WAADT.** C."), (2, "**WABERN.** D.")]
+    assert segment.letter_change(lines) == lines      # the letter changes with the column
+
+
+def test_checked_sub_headings_and_misread_headwords(monkeypatch, tmp_path):
+    monkeypatch.setattr(segment, "STOPLIST", set())
+    f = tmp_path / "c.tsv"
+    f.write_text("# comment\nmerge\t2\t154\tDER ALTE ZÜRICHKRIEG\nrename\t2\t154\tOORDIER\tCORDIER\n")
+    found = segment.corrections(f)
+    monkeypatch.setattr(segment, "corrections", lambda: found)
+    con = _volume({154: "[COL 1]\n**BERN.** Stadt.\n**DER ALTE ZÜRICHKRIEG.** Im Zwist.\n**OORDIER.** Pädagoge."}, 2)
+    a = segment.segment_volume(con, 2, "columns")
+    assert [x["headword"] for x in a] == ["BERN", "CORDIER"] and "Im Zwist" in a[0]["text"]
+    assert a[1]["text"].startswith("**CORDIER.**")
+
+
+def test_oe_read_as_ae_is_put_right_by_the_alphabet():
+    arts = [{"headword": h, "text": f"**{h}.** X", "flags": []} for h in ("HÖGGER", "HÆNGG", "HÖRBST", "HUBER")]
+    assert segment.fix_oe(arts, {1}) == 1 and arts[1]["headword"] == "HÖNGG" and arts[1]["text"] == "**HÖNGG.** X"
+
+
+def test_a_rebuild_keeps_the_numeric_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_mod, "struct_connect", lambda: structure.connect(tmp_path / "s.db"))
+    mk = lambda h: {"volume": 1, "pdf_page": 30, "printed_page": 20, "column": 1, "headword": h, "type": "tem",  # noqa: E731
+                    "flags": [], "target": None, "text": f"**{h}.** Text."}
+    build_mod.build([mk("A"), mk("B"), mk("C")], tmp_path / "1.db", "t", None)
+    build_mod.build([mk("A"), mk("BB"), mk("C")], tmp_path / "2.db", "t", None, tmp_path / "1.db")
+    assert sqlite3.connect(tmp_path / "2.db").execute("SELECT headword, id FROM articles ORDER BY id").fetchall() == [
+        ("A", 1), ("C", 3), ("BB", 4)]
+
+
+def test_the_corrections_file_is_well_formed():
+    merge, rename, kind = segment.corrections()
+    assert kind[(3, 259, "FREIBURG")] == "place" and kind[(8, 117, "MALEREI (DIE)")] == "topic"
+    assert (2, 154, "DER ALTE ZÜRICHKRIEG") in merge and rename[(7, 490, "GARTNER")] == "WEINGARTNER"
+    assert len(merge) > 100 and not merge & set(rename)
+
+
+@pytest.mark.parametrize("headword, text, typ", [
+    ("HILGARD", "**HILGARD.** KARL EMIL, aus Nordamerika, * 21. II. 1858 in Zürich, Bauingenieur.", "bio"),
+    ("ALBERTI", "**ALBERTI,** GIOACHIMO, von Bormio, 1595-1673, Podestà.", "bio"),
+    ("KONON", "**KONON** (CUNO, CONON), Bischof von Sitten, nahm 1179 teil.", "bio"),
+    ("BASSUS", "**BASSUS.** Familie. Siehe **BASSO**.", "verweis"),
+    ("APPENTEGGER, HANS", "**APPENTEGGER, HANS**. Siehe **ALLEMANN** (Bern) Nr. 2.", "verweis"),
+    ("CLINDY", "**CLINDY** (Kt. Waadt, Bez. Yverdon). Vorstadt von Yverdon.", "geo"),
+    ("BUWIX, VON", "**BUWIX**, von. Adeliges Ministerialengeschlecht des Klosters Pfäfers.", "fam"),
+    ("SEVOGEL", "**SEVOGEL.** † vornehme Achtburgerfamilie der Stadt Basel. — HANS, 1400-1450, des Rats.", "fam"),
+    ("THURGAUER ZEITUNG", "**THURGAUER ZEITUNG.** Tageszeitung, welche 1798-1803 als Wochenblatt erschien.", "tem"),
+])
+def test_article_types(headword, text, typ):
+    assert segment.guess_type(headword, text)[0] == typ
+
+
+def test_namesakes_are_listed_and_reached_by_stable_id(tmp_path, monkeypatch):
+    import db as db_module
+    monkeypatch.setattr(build_mod, "struct_connect", lambda: structure.connect(tmp_path / "s.db"))
+    mk = lambda p, t: {"volume": 1, "pdf_page": p, "printed_page": p, "column": 1, "headword": "ABT", "type": "fam",  # noqa: E731
+                       "flags": [], "target": None, "text": f"**ABT.** Familie der Stadt {t}."}
+    build_mod.build([mk(95, "Bern"), mk(96, "Zug")], tmp_path / "n.db", "t", None)
+    db_module.set_db_path(str(tmp_path / "n.db"))
+    a = db_module.get_article("Abt", 1)
+    assert "Bern" in a["article_text"] and [n["stable_id"] for n in a["namesakes"]] == ["hbls-1-96-ABT"]
+    assert "Zug" in db_module.get_article("hbls-1-96-ABT", 1)["article_text"]
+    assert db_module.get_article("hbls-1-97-ABT", 1) is None
+
+
+def test_a_family_from_a_place_is_still_a_family():
+    fam = {"type": "fam", "headword": "BIGLER", "text": "**BIGLER.** Familie aus Worb (Kt. Bern). — 1. CHRISTIAN, * 1802."}
+    place = {"type": "geo", "headword": "BUTTENBERG", "text": "**BUTTENBERG** (Kt. Luzern, Amt Sursee). Twing."}
+    assert structure.is_family(fam) and structure.is_place(place) and not structure.is_place(fam)
+
+
+def test_a_column_without_bold_headwords_is_still_cut(monkeypatch):
+    monkeypatch.setattr(segment, "STOPLIST", set())
+    con = _volume({611: "[HEADER] 594 CLAPARÈDE\n[COL 1]\n**CLANX.** Ehemalige Burg, an die Ramsch-\n"
+                        "[COL 2]\nCLAPARÈDE. Aus dem Languedoc stammende Familie. — 1. CLAUDE. [C. R.]\n"
+                        "JEAN, sein Bruder, † 1750."}, 2)
+    a = segment.segment_volume(con, 2, "columns")
+    assert [x["headword"] for x in a] == ["CLANX", "CLAPARÈDE"] and "JEAN, sein Bruder" in a[1]["text"]
+
+
+def test_a_single_plain_headword_between_bold_ones(monkeypatch):
+    monkeypatch.setattr(segment, "STOPLIST", set())
+    con = _volume({485: "[COL 1]\n**BUWIL** (Kt. Bern). Weiler. [L. J.]\nBUXTORF. Aus Camen eingewandert. [C. Ro.]\n"
+                        "HANS, sein Sohn. [C. Ro.]\nJOHANN, † 1629.\n**BUZIO.** Maler."}, 2)
+    assert [x["headword"] for x in segment.segment_volume(con, 2, "columns")] == ["BUWIL", "BUXTORF", "BUZIO"]
+
+
+@pytest.mark.parametrize("headword, text, given", [
+    ("DEDEKIND", "**DEDEKIND,** JULIUS WILHELM, * 1831 in Braunschweig, Dr. phil.", "Julius Wilhelm"),
+    ("BAHNMAIER", "**BAHNMAIER**, Joh. Christoph, * 23. X. 1834 in Basel.", "Joh. Christoph"),
+    ("HEIMONIUS", "**HEIMONIUS,** Abt von St. Maurice, wurde gegen 830 Bischof.", "Heimonius"),
+    ("HILGARD", "**HILGARD.** KARL EMIL, aus Nordamerika, * 21. II. 1858.", "Karl Emil"),
+])
+def test_the_person_of_a_biography(headword, text, given):
+    assert build_mod.bio_person({"headword": headword, "text": text})["given"] == given
+
+
+def test_oe_written_twice():
+    assert segment.clean_headword("KÖECHLIN.") == "KÖCHLIN" and segment.clean_headword("DŒERFLINGEN") == "DŒRFLINGEN"
+    assert segment.clean_headword("POET, MICHAEL") == "POET, MICHAEL"
+    assert segment.clean_headword("STÆEL") == "STÆEL"
+
+
+def test_the_life_years_of_a_biography():
+    p = build_mod.bio_person({"headword": "ALBERTI", "text": "**ALBERTI,** GIOACHIMO, von Bormio, 1595-1673, Podestà."})
+    assert (p["given"], p["birth"], p["death"]) == ("Gioachimo", 1595, 1673)
+    assert build_mod.bio_person({"headword": "ALBRECHT II", "text": "**ALBRECHT II.**, Herzog, * 1298, † 1358."})["given"] == "Albrecht II"

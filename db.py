@@ -366,20 +366,36 @@ def _page_text(result: dict, offset: int = 0) -> dict:
     return result
 
 
+def _namesakes(c, headword: str, volume: int, article_id: int) -> list[dict]:
+    """The other articles of the volume with this headword (Müller in Zürich, Müller in Basel), to ask for by stable_id."""
+    if "stable_id" not in _article_columns(c):
+        return []
+    rows = c.execute("SELECT stable_id, page, substr(article_text, 1, 120) AS begins FROM articles "
+                     "WHERE headword=? AND volume=? AND id!=? ORDER BY page, id LIMIT 20", (headword, volume, article_id))
+    return [dict(r) for r in rows]
+
+
 def get_article(headword: str, volume: int, offset: int = 0) -> dict | None:
+    """By headword and volume, or by `stable_id` ("hbls-4-68-HALLER") in place of the headword."""
     with conn() as c:
+        if (headword or "").strip().startswith("hbls-"):
+            if "stable_id" not in _article_columns(c):
+                return None
+            r = c.execute("SELECT headword, volume, id FROM articles WHERE stable_id=?", (headword.strip(),)).fetchone()
+            return _article(c, r["id"], offset) if r else None
         headword = _stored_headword(c, headword, volume)
-        row = c.execute(
-            "SELECT * FROM articles WHERE headword=? AND volume=?",
-            (headword, volume)).fetchone()
-        if not row:
-            return None
-        result = _row(row)
-        result["members"] = _rows(c.execute(
-            "SELECT given, birth_year, death_year, member_n "
-            "FROM members WHERE article_id=? ORDER BY member_n",
-            (result["id"],)).fetchall())
-        return _page_text(result, offset)
+        r = c.execute("SELECT id FROM articles WHERE headword=? AND volume=? ORDER BY page, id LIMIT 1", (headword, volume)).fetchone()
+        return _article(c, r["id"], offset) if r else None
+
+
+def _article(c, article_id: int, offset: int = 0) -> dict:
+    result = _row(c.execute("SELECT * FROM articles WHERE id=?", (article_id,)).fetchone())
+    result["members"] = _rows(c.execute("SELECT given, birth_year, death_year, member_n FROM members "
+                                        "WHERE article_id=? ORDER BY member_n", (article_id,)).fetchall())
+    others = _namesakes(c, result["headword"], result["volume"], article_id)
+    if others:
+        result["namesakes"] = others
+    return _page_text(result, offset)
 
 
 def get_article_by_id(article_id: int) -> dict | None:

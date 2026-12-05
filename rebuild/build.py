@@ -84,9 +84,34 @@ def plain(text: str) -> str:
     return t
 
 
+_GIVEN = re.compile(r"^[\s,.]*(?:\([^)]*\)[\s,.]*)?([^\W\d_][^,;()*†:\d.]{0,40}?)\.?\s*(?:[,;(*†]|\.\s)")
+_NAME_PARTICLES = {"von", "der", "de", "di", "du", "del", "della", "la", "le", "van", "des", "zu", "zum", "gen.", "dit"}
+_TITLES = {"abt", "bischof", "erzbischof", "könig", "kaiser", "papst", "herzog", "graf", "magister", "chorherr", "propst", "maler", "goldschmied",
+           "äbtissin", "aebtissin", "königin", "kaiserin", "name", "sohn", "tochter", "freiherr", "baron", "ritter", "dr", "prof", "familie"}
+
+
+def given_from_text(a: dict) -> str:
+    """The forename where it follows the headword ("DEDEKIND, JULIUS WILHELM, * 1831"); the headword itself where
+    it is the name ("HEIMONIUS, Abt von St. Maurice")."""
+    body = plain(a["text"])
+    body = body[len(a["headword"]):] if body.startswith(a["headword"]) else re.sub(r"^\S+", "", body, count=1)
+    m = _GIVEN.match(re.sub(r"\b([A-ZÄÖÜ][a-zäöü]{0,4})\.(?=\s[A-ZÄÖÜ])", r"\1·", body[:60]) + body[60:])   # Joh. Christoph
+    words = m.group(1).replace("·", ".").split() if m else []
+    ok = bool(words) and words[0].lower() not in _NAME_PARTICLES and words[0].lower().rstrip(".") not in _TITLES \
+        and all(w[0].isupper() or w.lower() in _NAME_PARTICLES for w in words) and len(words) <= 6
+    name = proper(" ".join(words)) if ok else proper(re.split(r"[,(]", a["headword"])[0].strip())
+    return re.sub(r"\b[IVX][ivx]+\b", lambda m: m.group(0).upper(), name)   # Albrecht II
+
+
 def bio_person(a: dict) -> dict | None:
     if "," not in a["headword"]:
-        return None
+        from .members import years
+        body = plain(a["text"])
+        b, d = years(body[:400])
+        m = re.search(r",\s*(1\d{3})\s*-\s*(?:†\s*)?(1\d{3})(?=[,.;])", body[:260])   # "von Bormio, 1595-1673,"
+        if m and b is None and d is None:
+            b, d = int(m.group(1)), int(m.group(2))
+        return {"nr": None, "given": given_from_text(a), "birth": b, "death": d}
     given = a["headword"].split(",", 1)[1].strip()
     if not given or given.upper() in ("VON", "DE", "DI", "DE LA"):
         return None
@@ -97,7 +122,13 @@ def bio_person(a: dict) -> dict | None:
     return {"nr": None, "given": proper(given), "birth": b, "death": d}
 
 
-def build(articles: list[dict], out: Path, version: str, pages_db: Path | None):
+def build(articles: list[dict], out: Path, version: str, pages_db: Path | None, ids_from: Path | None = None):
+    """`ids_from`: an earlier build whose numeric article ids are kept (the Swiss History Bot cites "hbls:10481",
+    and an unchanged article keeps its embeddings); new articles get numbers after the last one."""
+    old_ids: dict[str, int] = {}
+    if ids_from:
+        old_ids = dict(sqlite3.connect(f"file:{ids_from}?mode=ro", uri=True).execute("SELECT stable_id, id FROM articles"))
+    next_id = max(old_ids.values(), default=0)
     out.unlink(missing_ok=True)
     con = sqlite3.connect(out)
     con.executescript(server_db.SCHEMA_SQL)
@@ -117,19 +148,23 @@ def build(articles: list[dict], out: Path, version: str, pages_db: Path | None):
         text = plain(a["text"])
         typ = a["type"]
         res = None if is_place(a) else structured.get(text_hash(a))   # by text, never by headword and page
-        if res and res["members"] and typ not in ("verweis",):
+        if res and typ != "verweis" and a.get("kind") != "topic" and len(res["members"]) >= (3 if typ == "bio" else 1):
             typ = "fam"
         cat = "tem" if typ == "verweis" else typ
+        num = old_ids.get(sid)
+        if num is None and old_ids:
+            next_id += 1
+            num = next_id
         cur = con.execute(
-            "INSERT INTO articles (headword, volume, page, snippet, article_text, pdf_url, category, lexical_class, "
+            "INSERT INTO articles (id, headword, volume, page, snippet, article_text, pdf_url, category, lexical_class, "
             "stable_id, pdf_page, printed_page, column_no, type, target, flags, version) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (a["headword"], a["volume"], a["pdf_page"], text[:300], text,
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (num, a["headword"], a["volume"], a["pdf_page"], text[:300], text,
              PDF_URL.format(v=a["volume"], p=a["pdf_page"]), cat, json.dumps([LEXICAL[cat]], ensure_ascii=False),
              sid, a["pdf_page"], a.get("printed_page"), a.get("column"), typ, a.get("target"),
              json.dumps(a["flags"], ensure_ascii=False) if a["flags"] else None, version))
         art_id = cur.lastrowid
-        if typ == "bio":
+        if typ == "bio" and not (res and res["members"]):
             p = bio_person(a)
             if p:
                 con.execute("INSERT INTO members (article_id, given, birth_year, death_year, member_n, stable_id, "
@@ -217,10 +252,11 @@ def main():
     ap.add_argument("--articles", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--version", required=True)
+    ap.add_argument("--ids-from", type=Path, help="keep the numeric article ids of this earlier build")
     ap.add_argument("--pages-db", default=str(ROOT / "pages.db"))
     a = ap.parse_args()
     arts = [json.loads(ln) for ln in open(a.articles)]
-    build(arts, Path(a.out), a.version, Path(a.pages_db))
+    build(arts, Path(a.out), a.version, Path(a.pages_db), a.ids_from)
 
 
 if __name__ == "__main__":

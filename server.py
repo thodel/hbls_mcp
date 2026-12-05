@@ -145,7 +145,8 @@ def search(query: str, limit: int = 20) -> list[dict]:
 
 @mcp.tool()
 def get_article(headword: str, volume: int, offset: int = 0) -> dict:
-    """Fetch an article by headword + volume number. The few articles longer than 100,000 characters
+    """Fetch an article by headword + volume number, or by its `stable_id` ("hbls-4-68-HALLER") given as headword.
+    Where several articles of the volume share the headword, `namesakes` lists the others. The few articles longer than 100,000 characters
     (cantons) come in parts: while the answer has `next_offset`, pass it as `offset` for the next part."""
     r = db_module.get_article(headword, volume, offset)
     if not r:
