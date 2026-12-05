@@ -349,6 +349,29 @@ def test_run_takes_the_ids_of_the_database(setup):
     assert set(links) <= known
 
 
+def test_install_copies_one_level_and_checks_the_build(setup):
+    db, hls, out = setup
+    c = sqlite3.connect(db)
+    c.execute("INSERT INTO meta VALUES ('data_version', 'test-1')")
+    c.commit()
+    hl.run(str(db), str(out), hls, log=lambda m: None)
+    n = hl.install(str(out), str(db))
+    t = sqlite3.connect(db)
+    assert n == t.execute("SELECT count(*) FROM article_links").fetchone()[0] > 0
+    assert {r[0] for r in t.execute("SELECT level FROM article_links")} == {"sicher"}
+    assert json.loads(t.execute("SELECT value FROM meta WHERE key = 'hls_links'").fetchone()[0])["links"] == n
+    assert hl.install(str(out), str(db)) == n                              # again: replaced, not doubled
+    t.execute("UPDATE meta SET value = 'test-2' WHERE key = 'data_version'")
+    t.commit()
+    with pytest.raises(ValueError, match="test-1"):                        # links of another build
+        hl.install(str(out), str(db))
+    t.execute("UPDATE meta SET value = 'test-1' WHERE key = 'data_version'")
+    t.execute("UPDATE articles SET stable_id = 'x' WHERE stable_id = 'hbls-4-510-KISTLER'")
+    t.commit()
+    with pytest.raises(ValueError, match="not in the target"):
+        hl.install(str(out), str(db))
+
+
 def test_offline_cache_miss_raises(tmp_path):
     hls = hl.HLS(tmp_path / "c.db", offline=True)
     with pytest.raises(LookupError):

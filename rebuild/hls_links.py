@@ -29,6 +29,7 @@ fit equally well (mehrdeutig), and an exact name whose canton differs (prüfen).
 A family whose HBLS years do not overlap the HLS time span drops one level.
 
     python -m rebuild.hls_links --db hbls.db --out hls_links.db [--cache hls_cache.db] [--kinds fam,geo,bio,member]
+    python -m rebuild.hls_links install hls_links.db hbls.db [--levels sicher]   # into the served database
 
 The HLS endpoint is $HLS_MCP_URL (default https://tei.dh.unibe.ch/mcp/hls/mcp; on tei
 http://127.0.0.1:8004/mcp/hls/mcp). Public access needs $HLS_MCP_AUTH, the full Authorization header value.
@@ -831,14 +832,68 @@ def run(db: str, out: str, hls: HLS, kinds=("fam", "geo", "bio", "member"), limi
     stats["_dropped"]["ähnlicher Name, HLS-Artikel gehört einem gleichnamigen"] = dst.execute(
         "DELETE FROM article_links WHERE why LIKE 'Name ähnlich%' AND EXISTS (SELECT 1 FROM article_links o WHERE "
         "o.hls_id = article_links.hls_id AND o.kind = article_links.kind AND o.why LIKE 'Name gleich%')").rowcount
-    meta = {"input": str(db), "hls_url": hls.url, "built": time.strftime("%Y-%m-%d %H:%M"),
+    version = src.execute("SELECT value FROM meta WHERE key = 'data_version'").fetchone() \
+        if src.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone() else None
+    meta = {"input": str(db), "data_version": version[0] if version else "", "hls_url": hls.url, "built": time.strftime("%Y-%m-%d %H:%M"),
             "stats": json.dumps({k: dict(v) for k, v in stats.items()}, ensure_ascii=False)}
     dst.executemany("INSERT OR REPLACE INTO link_meta VALUES (?,?)", meta.items())
     dst.commit()
     return {k: dict(v) for k, v in stats.items()}
 
 
+INSTALL_SCHEMA = """
+CREATE TABLE article_links (
+    hbls_id TEXT NOT NULL,   -- articles.stable_id or members.stable_id
+    hls_id  TEXT NOT NULL,   -- HLS article number, e.g. 023797
+    level   TEXT NOT NULL,
+    why     TEXT,
+    kind    TEXT,            -- fam / geo / bio / member
+    PRIMARY KEY (hbls_id, hls_id)
+);
+CREATE INDEX ix_article_links_hls ON article_links(hls_id);
+"""
+
+
+def install(links: str, target: str, levels=("sicher",)) -> int:
+    """Copy the links of the given levels into an HBLS database as the table `article_links` (replacing it), with a
+    `meta` row `hls_links`. Refuses unless the links were computed on the same `data_version` and every `hbls_id`
+    exists in the target: a rebuild changes ids, and links from another build would point at the wrong items."""
+    src = sqlite3.connect(f"file:{links}?mode=ro", uri=True)
+    lmeta = dict(src.execute("SELECT key, value FROM link_meta"))
+    dst = sqlite3.connect(target)
+    have = dst.execute("SELECT value FROM meta WHERE key = 'data_version'").fetchone()
+    if not have or lmeta.get("data_version") != have[0]:
+        raise ValueError(f"links computed on {lmeta.get('data_version')!r}, target is {have[0] if have else None!r}")
+    q = ",".join("?" * len(levels))
+    rows = src.execute(f"SELECT hbls_id, hls_id, level, why, kind FROM article_links WHERE level IN ({q})",
+                       tuple(levels)).fetchall()
+    known = {r[0] for t in ("articles", "members") for r in dst.execute(f"SELECT stable_id FROM {t}")}
+    unknown = [r[0] for r in rows if r[0] not in known]
+    if unknown:
+        raise ValueError(f"{len(unknown)} ids not in the target, e.g. {unknown[:3]}")
+    with dst:
+        dst.execute("DROP TABLE IF EXISTS article_links")
+        for stmt in INSTALL_SCHEMA.strip().split(";"):
+            if stmt.strip():
+                dst.execute(stmt)
+        dst.executemany("INSERT INTO article_links VALUES (?,?,?,?,?)", rows)
+        dst.execute("INSERT OR REPLACE INTO meta VALUES ('hls_links', ?)", (json.dumps(
+            {"levels": list(levels), "links": len(rows), "data_version": have[0], "computed": lmeta.get("built"),
+             "hls_url": lmeta.get("hls_url"), "method": "rebuild/hls_links.py, see rebuild/hls_links.md"},
+            ensure_ascii=False),))
+    return len(rows)
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["install"]:
+        ap = argparse.ArgumentParser(description="copy links into an HBLS database as article_links")
+        ap.add_argument("links", help="output database of a run")
+        ap.add_argument("target", help="HBLS database to write into")
+        ap.add_argument("--levels", default="sicher")
+        a = ap.parse_args(argv[1:])
+        print(f"{install(a.links, a.target, tuple(a.levels.split(',')))} Verknüpfungen in {a.target}")
+        return
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--db", required=True, help="HBLS database (read only)")
     ap.add_argument("--out", required=True, help="output database with article_links")

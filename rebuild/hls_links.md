@@ -28,6 +28,20 @@ HLS_MCP_AUTH='Basic …' python -m rebuild.hls_links --db hbls.db --out hls_link
 
 Nicht verknüpft werden 1'732 Verweise («Siehe …») und 1'492 Sachartikel.
 
+## In der Live-DB
+
+Seit 05.12.2026 steht die Stufe «sicher» (8'906 Verknüpfungen) als Tabelle `article_links` in
+`idhefix:/home/tobias/mcp/data/hbls.db`, mit der Zeile `hls_links` in `meta`. Vorher wurde die DB nach
+`hbls.pre-links-2026-12-05.db` gesichert. Eingespielt mit:
+
+```bash
+python -m rebuild.hls_links install hls_links.db hbls.db --levels sicher
+```
+
+`install` ersetzt die Tabelle und verweigert, wenn die Verknüpfungen auf einer anderen `data_version` gerechnet sind oder
+eine ID im Ziel fehlt. **Nach jedem Neubau** (neue `data_version`) die Verknüpfung neu rechnen und neu einspielen; der
+Neubau selbst bringt die Tabelle nicht mit.
+
 ## Stichprobe auf ocr2 (05.12.2026): 50 Fälle von Hand
 
 Frisch gezogen (Seed 20261205), geschichtet nach Art und Stufe wie die früheren; das Skript wurde danach nicht mehr geändert.
@@ -162,6 +176,6 @@ jetzt zur Prüfung, weil im Artikelkopf nur Schaffhausen erkannt wurde.
 
 ## Offen
 
-- Die Tabelle ist nicht in der Live-DB. Ob und wie sie übernommen wird, ist noch nicht entschieden.
+- Die Server-Werkzeuge zeigen die Verknüpfungen noch nicht an (etwa `hls_id` bei `get_member` und `get_article`).
 - Wikidata ist noch nicht verknüpft. Der nächste Schritt wäre: HLS-ID → Wikidata über P902 (HLS-ID) per SPARQL,
   ein Aufruf für alle.
