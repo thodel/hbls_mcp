@@ -129,12 +129,13 @@ def headword_parts(headword: str) -> tuple[list[str], str | None]:
 _GIVEN_IN_TEXT = re.compile(r"^[,.]\s*(?:—\s*)?(?:1\.\s*)?((?:[A-ZÄÖÜÆŒÉÈÎ][\w'’-]+\.?\s?){1,4})(?:(?:de|von|di|du)\s?)?,")
 
 
-def person_parts(headword: str, text: str | None) -> tuple[list[str], str | None]:
+def person_parts(headword: str, text: str | None, typ: str | None = None) -> tuple[list[str], str | None]:
     """headword_parts, corrected by the text: «MEZ» with the text «MEZ, ADAM, Orientalist» is a person, the OCR
     set only the family name in bold; «EPP, ÆPP, ÆPT. Urner Geschlecht» has spellings, not a forename."""
     names, given = headword_parts(headword)
     rest = after_name(headword, text or "")
-    if given and not rest.lstrip().startswith(",") and _FAM.search(squeeze(rest, 120)):
+    # a person typed `bio` stays one: «BOUDON, DAVID. Genferischer Graveur, aus einer … Familie»
+    if given and typ != "bio" and not rest.lstrip().startswith(",") and _FAM.search(squeeze(rest, 120)):
         return names + ([given] if norm(given) != norm(names[0]) else []), None
     if not given and len(names) == 1 and not re.search(r"[(,]", headword):
         m = _GIVEN_IN_TEXT.match(rest)
@@ -370,7 +371,7 @@ def kind_of(headword: str, text: str, typ: str | None) -> str:
     """What to look for in the HLS. The type of the rebuild is right for about four in five articles, so the head
     of the article is read as well: a «(Kt. …, S. GLS)» is a place whatever the type says, «NAME, VORNAME» a
     person, and an article typed `tem` or `geo` that opens as a family is one."""
-    names, given = person_parts(headword, text)
+    names, given = person_parts(headword, text, typ)
     body = body_of(headword, text)
     read = article_kind(names[-1] if names else "", body)
     if typ == "verweis" or read == "skip" or (len(body) < 200 and _SEE.search(body)):
@@ -381,8 +382,8 @@ def kind_of(headword: str, text: str, typ: str | None) -> str:
         return "geo"
     if typ == "fam" and not headword_parts(headword)[1]:
         return "fam"  # «ZAHN. CHRISTIAN, …»: its persons are members
-    if given:
-        return "bio"
+    if given or (typ == "bio" and read != "fam"):
+        return "bio"  # since 2026.12-ocr2 a person article carries its person as a member (source `bio`)
     if typ == "fam":
         return "fam"
     if typ == "geo":
@@ -793,7 +794,7 @@ def run(db: str, out: str, hls: HLS, kinds=("fam", "geo", "bio", "member"), limi
     if limit:
         rows = rows[:limit]
     members, branches = defaultdict(list), defaultdict(list)
-    for r in src.execute("SELECT article_id, stable_id, given, birth_year, death_year, member_n FROM members "
+    for r in src.execute("SELECT article_id, stable_id, given, birth_year, death_year, member_n, source FROM members "
                          "ORDER BY article_id, id"):
         members[r[0]].append(r[1:])
     for aid, canton in src.execute("SELECT article_id, canton FROM branches WHERE canton IS NOT NULL"):
@@ -801,17 +802,21 @@ def run(db: str, out: str, hls: HLS, kinds=("fam", "geo", "bio", "member"), limi
     persons = Persons(hls) if {"bio", "member"} & set(kinds) else None
     for n, (aid, hid, hw, text, typ) in enumerate(rows, 1):
         kind = kind_of(hw, text, typ)
-        names, given = person_parts(hw, text)
+        names, given = person_parts(hw, text, typ)
         stats["_types"][kind] += 1
         mem = members.get(aid, [])
         if kind in ("fam", "geo") and kind in kinds:
             if kind not in cats:
                 cats[kind] = Catalogue(hls, kind)
             store(kind, hid, aid, None, match_named(kind, hw, text, cats[kind], hls, branches.get(aid, ())))
-        elif kind == "bio" and given:
-            own = [m for m in mem if given_key(m[1]) == given_key(given)][:1]
+        elif kind == "bio":
+            # the person of the article: the member the rebuild made of it, else the one with the forename
+            own = ([m for m in mem if m[5] == "bio"] or [m for m in mem if given and given_key(m[1]) == given_key(given)])[:1]
+            if not given and own and norm(own[0][1]) != norm(names[0]):
+                given = own[0][1]  # «WIDERHOLD (WIEDERHOLD), KONRAD»: the rebuild cut the headword before the forename
+
             mem = [m for m in mem if m not in own]  # the person of the article: one link, not two
-            if "bio" in kinds:
+            if "bio" in kinds and given:
                 b, d = own[0][2:4] if own else life_years(after_name(hw, text))
                 store("bio", hid, aid, None, match_person(given, b, d, persons.named(names)))
         if mem and kind != "geo" and "member" in kinds:

@@ -263,6 +263,8 @@ def setup(tmp_path):
         (8, "hbls-4-511-KISTLER", "KISTLER", "fam", "KISTLER. Familie des Kts. Bern. 1500."),
         (9, "hbls-5-3-MEYER", "MEYER", "fam", "MEYER. Name mehrerer Familien. 1600."),
         (10, "hbls-3-70-ERLACHHANS", "ERLACH, HANS", "bio", "ERLACH, HANS, * 1500, † 1560, Maler."),
+        (14, "hbls-3-72-ERLACH", "ERLACH", "bio", "ERLACH (VON ERLACH), RUDOLF, * 1299, Ritter."),
+        (15, "hbls-3-73-ERLACHHANS", "ERLACH, HANS", "bio", "ERLACH, HANS, Maler, aus einer Familie von Bern."),
         (11, "hbls-3-71-ERLACHPAUL", "ERLACH, PAUL", "tem", "ERLACH, PAUL, * 1700 in Bern, † 1760."),
     ])
     c.execute("INSERT INTO branches(article_id, label, canton) VALUES (9, 'A', 'Zürich')")
@@ -276,6 +278,9 @@ def setup(tmp_path):
                    (5, "hbls-3-68-ERLACH-2#1~2", "Hans", 1500, 1560, 1),    # the second branch starts at 1 again
                    (5, "hbls-3-68-ERLACH-2#u1", "Paul", 1700, None, None),
                    (10, "hbls-3-70-ERLACHHANS#u1", "Hans", 1500, 1560, None)])
+    c.executemany("INSERT INTO members(article_id, stable_id, given, birth_year, death_year, source) VALUES (?,?,?,?,?,?)",
+                  [(14, "hbls-3-72-ERLACH#u1", "Rudolf", 1299, 1360, "bio"),
+                   (15, "hbls-3-73-ERLACHHANS#u1", "Hans", 1500, 1560, "bio")])
     c.commit()
     calls = [("list_articles_by_category", {"category": "fam", "limit": 500, "offset": 0}, FAM),
              ("list_articles_by_category", {"category": "geo", "limit": 500, "offset": 0}, GEO),
@@ -336,6 +341,8 @@ def test_run_takes_the_ids_of_the_database(setup):
     assert "hbls-3-68-ERLACH-2#2" not in links                               # no dates
     assert links["hbls-3-70-ERLACHHANS"] == ("P3", "sicher", "bio")         # the article, not its member row too
     assert "hbls-3-70-ERLACHHANS#u1" not in links
+    assert links["hbls-3-72-ERLACH"] == ("P1", "sicher", "bio")             # forename and dates from its member row
+    assert links["hbls-3-73-ERLACHHANS"] == ("P3", "sicher", "bio")         # «aus einer Familie»: still a person
     assert links["hbls-3-71-ERLACHPAUL"] == ("P4", "sicher", "bio")         # typed tem, dates from the text
     src = sqlite3.connect(db)
     known = {r[0] for t in ("articles", "members") for r in src.execute(f"SELECT stable_id FROM {t}")}

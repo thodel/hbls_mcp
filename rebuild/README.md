@@ -88,7 +88,7 @@ Second check (03.12.2026), against the live database and the word boxes of the t
   These pages are read again, and a new reading replaces the old one only if it holds more of the text layer.
 - 4,983 member ids stood for several persons, because numbering starts again in each branch (HALLER#1 four
   times). Repeats are now `#1~2`, `#1~3`. `hls_links.py` reads the ids from the
-  database (12,972 links to the HLS, see `hls_links.md`).
+  database (13,188 links to the HLS on 2026.12-ocr2, see `hls_links.md`).
 - An article whose line break the OCR lost after the signature before it (SEEGRÆBEN) is cut.
 
 Third check (04.12.2026), after going live, through the questions of the Swiss History Bot:
