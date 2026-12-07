@@ -265,7 +265,66 @@ def db_stats() -> dict[str, Any]:
             "text_mb":         round(txt_chars / 1e6, 1),
             "volumes":         dict(vol_cnts),
             **_meta(c),
+            **_links_meta(c),
         }
+
+
+def _links_meta(c) -> dict[str, Any]:
+    if "article_links" not in _tables(c):
+        return {}
+    n = c.execute("SELECT COUNT(*) FROM article_links").fetchone()[0]
+    row = c.execute("SELECT value FROM meta WHERE key='hls_links'").fetchone() if "meta" in _tables(c) else None
+    info = json.loads(row[0]) if row else {}
+    return {"hls_links": {"links": n, "levels": info.get("levels"), "data_version": info.get("data_version"),
+                          "computed": info.get("computed")}}
+
+
+HLS_URL = "https://hls-dhs-dss.ch/de/articles/{}/"
+
+
+def _hls(c, ids) -> dict[str, list[dict]]:
+    """The HLS articles linked to these stable ids (rebuild/hls_links.py, table `article_links`): {stable_id: [...]}.
+    Empty where the database has no links (built before them, or a rebuild that has not been linked yet)."""
+    ids = sorted({i for i in ids if i})
+    if not ids or "article_links" not in _tables(c):
+        return {}
+    out: dict[str, list[dict]] = {}
+    for k in range(0, len(ids), 500):
+        part = ids[k:k + 500]
+        for hid, hls_id, level, why in c.execute(
+                f"SELECT hbls_id, hls_id, level, why FROM article_links WHERE hbls_id IN ({','.join('?' * len(part))}) "
+                "ORDER BY hbls_id, hls_id", part):
+            out.setdefault(hid, []).append({"hls_id": hls_id, "url": HLS_URL.format(hls_id), "level": level, "why": why})
+    return out
+
+
+def _with_hls(c, rows: list[dict], key: str = "stable_id") -> list[dict]:
+    links = _hls(c, (r.get(key) for r in rows))
+    for r in rows:
+        if r.get(key) in links:
+            r["hls"] = links[r[key]]
+    return rows
+
+
+def find_by_hls(hls_id: str) -> dict:
+    """The HBLS articles and family members linked to one HLS article (its number, "020070")."""
+    hls_id = re.sub(r"\D", "", hls_id or "").zfill(6)
+    with conn() as c:
+        if "article_links" not in _tables(c):
+            return {"error": "This HBLS database has no links to the HLS.", "not_found": False}
+        rows = c.execute("SELECT hbls_id, kind, level, why FROM article_links WHERE hls_id=? ORDER BY hbls_id", (hls_id,)).fetchall()
+        out = {"hls_id": hls_id, "url": HLS_URL.format(hls_id), "articles": [], "members": []}
+        for hid, kind, level, why in rows:
+            if "#" in hid:
+                m = c.execute("SELECT m.given, m.birth_year, m.death_year, a.headword, a.volume, a.page, a.pdf_url "
+                              "FROM members m JOIN articles a ON a.id = m.article_id WHERE m.stable_id=?", (hid,)).fetchone()
+                if m:
+                    out["members"].append({"stable_id": hid, **dict(m), "level": level, "why": why})
+            else:
+                a = c.execute("SELECT headword, volume, page, type, pdf_url, snippet FROM articles WHERE stable_id=?", (hid,)).fetchone()
+                if a:
+                    out["articles"].append({"stable_id": hid, **dict(a), "level": level, "why": why})
+        return out
 
 
 def _tables(c) -> set[str]:
@@ -392,6 +451,8 @@ def _article(c, article_id: int, offset: int = 0) -> dict:
     result = _row(c.execute("SELECT * FROM articles WHERE id=?", (article_id,)).fetchone())
     result["members"] = _rows(c.execute("SELECT given, birth_year, death_year, member_n FROM members "
                                         "WHERE article_id=? ORDER BY member_n", (article_id,)).fetchall())
+    if result.get("stable_id"):
+        _with_hls(c, [result])
     others = _namesakes(c, result["headword"], result["volume"], article_id)
     if others:
         result["namesakes"] = others
@@ -499,7 +560,7 @@ def get_family_members(headword: str, volume: int, limit: int = FAMILY_LIMIT, of
             ORDER BY a.id, m.id
             LIMIT ? OFFSET ?
         """, (headword, volume, clamp(limit, FAMILY_LIMIT, cap=FAMILY_LIMIT), clamp_offset(offset))).fetchall()
-    return [_brief(r) for r in rows]
+        return _with_hls(c, [_brief(r) for r in rows])
 
 
 def _brief(row) -> dict:
@@ -535,7 +596,13 @@ def get_member(member_id: str) -> dict | None:
         text, s, e = d.pop("article_text") or "", d.pop("text_start"), d.pop("text_end")
         if s is not None:
             d["passage"] = text[s:e if e is not None and e - s <= 4000 else s + 4000].strip()
-        return _decode(d)
+        d = _decode(d)
+        links = _hls(c, [d.get("stable_id"), d.get("article_id")])
+        if d.get("stable_id") in links:
+            d["hls"] = links[d["stable_id"]]
+        if d.get("article_id") in links:
+            d["article_hls"] = links[d["article_id"]]
+        return d
 
 
 def _name_splits(query: str) -> list[tuple[str, str]]:
@@ -595,7 +662,8 @@ def search_persons(query: str, limit: int = 50) -> list[dict]:
         if k not in seen:
             seen.add(k)
             out.append(d)
-    return out[:limit]
+    with conn() as c:
+        return _with_hls(c, out[:limit])
 
 
 def search_bio(query: str, limit: int = 50) -> list[dict]:

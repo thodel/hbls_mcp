@@ -44,6 +44,7 @@ without a `type` is read as a stdio server and skipped.
 | `get_article_by_page` | Article at a given volume + page |
 | `list_volume` | Paginated list of all articles in a volume |
 | `get_family_members` | Persons listed under a family article, 150 at a time (`limit`, `offset`) |
+| `find_by_hls` | HBLS articles and family members linked to one HLS article (by its number) |
 | `search_persons` | Search persons by forename or family name, or both ("Peter Kistler", "Kistler, Peter") |
 | `get_member` | One family member by stable id: years, branch, offices, kinship, passage (rebuilt database) |
 | `search_bio` | Search biographies only (bio category) |
@@ -210,3 +211,12 @@ HBLS_DB=/data/hbls.db HBLS_SERVER=http://localhost:8003 pytest test_hbls_mcp.py
 
 Requires Python 3.10+ (`X | None` annotations); the container image is
 `python:3.12-slim`.
+
+## Links to the HLS
+
+Where an article or a family member corresponds to an HLS article with certainty, the answers of `get_article`,
+`get_family_members`, `search_persons` and `get_member` carry it as `hls` (number, link, the reason for the link);
+`find_by_hls` goes the other way, and `corpus_stats` reports the number of links. The links are machine-made by
+`rebuild/hls_links.py` and only the level «sicher» is installed (sample in `rebuild/hls_links.md`). A rebuilt
+database has none until they are computed again and installed (`python -m rebuild.hls_links install`).
+

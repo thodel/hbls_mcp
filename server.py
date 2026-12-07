@@ -92,7 +92,9 @@ INSTRUCTIONS = (
     "Der Text ist maschinell gelesen (OCR) und die Familienmitglieder sind maschinell ausgezeichnet: "
     "vereinzelte Lesefehler und Fehlzuordnungen sind möglich, im Zweifel den Scan (pdf_url) prüfen. "
     "Eine Person findet search_persons (\"Peter Kistler\"), eine Familie get_family_members, "
-    "die Textstelle zu einem Mitglied get_member."
+    "die Textstelle zu einem Mitglied get_member. "
+    "Wo ein Artikel oder eine Person sicher einem HLS-Artikel entspricht, steht dieser unter `hls`; "
+    "find_by_hls geht vom HLS-Artikel zurück zum HBLS."
 )
 
 mcp = MCPServer(
@@ -207,6 +209,13 @@ def search_bio(query: str, limit: int = 50) -> list[dict]:
 def get_pdf_url(headword: str, volume: int, page: int) -> dict:
     """Return the PDF URL for a specific article page."""
     return db_module.get_pdf_url(headword, volume, page)
+
+
+@mcp.tool()
+def find_by_hls(hls_id: str) -> dict:
+    """The HBLS articles and family members linked to one HLS article, by its number ("020070" or
+    "https://hls-dhs-dss.ch/de/articles/020070/"). The links are machine-made; only the level «sicher» is kept."""
+    return db_module.find_by_hls(hls_id)
 
 
 @mcp.tool()
