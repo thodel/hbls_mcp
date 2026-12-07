@@ -472,3 +472,29 @@ def test_the_life_years_of_a_biography():
     p = build_mod.bio_person({"headword": "ALBERTI", "text": "**ALBERTI,** GIOACHIMO, von Bormio, 1595-1673, Podestà."})
     assert (p["given"], p["birth"], p["death"]) == ("Gioachimo", 1595, 1673)
     assert build_mod.bio_person({"headword": "ALBRECHT II", "text": "**ALBRECHT II.**, Herzog, * 1298, † 1358."})["given"] == "Albrecht II"
+
+
+def test_hls_links_are_shown_where_the_database_has_them(rebuilt, tmp_path):
+    import shutil
+    db = rebuilt
+    assert "hls" not in db.get_article("KISTLER", 4) and "hls_links" not in db.db_stats()   # no table: nothing
+    assert "error" in db.find_by_hls("020070")
+    path = tmp_path / "linked.db"
+    shutil.copy(db._DB_PATH, path)
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE article_links (hbls_id TEXT, hls_id TEXT, level TEXT, why TEXT, kind TEXT)")
+    con.executemany("INSERT INTO article_links VALUES (?,?,?,?,?)", [
+        ("hbls-4-510-KISTLER", "023797", "sicher", "Name gleich (Kistler), Kanton BE", "fam"),
+        ("hbls-4-510-KISTLER#u6", "014335", "sicher", "Vorname gleich (Hermann)", "member")])
+    con.execute("INSERT INTO meta VALUES ('hls_links', ?)", (json.dumps({"levels": ["sicher"], "data_version": "test-1"}),))
+    con.commit()
+    db.set_db_path(str(path))
+    assert db.get_article("KISTLER", 4)["hls"][0]["url"] == "https://hls-dhs-dss.ch/de/articles/023797/"
+    fam = db.get_family_members("KISTLER", 4)
+    assert [m.get("hls", [{}])[0].get("hls_id") for m in fam if m.get("hls")] == ["014335"]
+    assert db.search_persons("Hermann Kistler")[0]["hls"][0]["hls_id"] == "014335"
+    m = db.get_member("hbls-4-510-KISTLER#u6")
+    assert m["hls"][0]["hls_id"] == "014335" and m["article_hls"][0]["hls_id"] == "023797"
+    back = db.find_by_hls("https://hls-dhs-dss.ch/de/articles/14335/")
+    assert [x["stable_id"] for x in back["members"]] == ["hbls-4-510-KISTLER#u6"] and back["articles"] == []
+    assert db.db_stats()["hls_links"]["links"] == 2
